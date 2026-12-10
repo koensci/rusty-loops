@@ -115,6 +115,18 @@ struct Cli {
     #[arg(long = "no-spike-filter")]
     no_spike_filter: bool,
 
+    /// Enable experimental adaptive 3-scale Rouse-bridge PSF selection during OMP refinement
+    #[arg(long = "multiscale-psf")]
+    multiscale_psf: bool,
+
+    /// Disable hybrid 2D local pedestal (7-of-8 trimmed Donut + strictly interior post-OMP Lower-Left quadrant)
+    #[arg(long = "no-hybrid-pedestal")]
+    no_hybrid_pedestal: bool,
+
+    /// Maximum active tethers deconvolved per connected PSF-overlap component (default: 256; set 1 for single-pass ablation)
+    #[arg(long = "max-component-tethers", default_value_t = 256)]
+    max_component_tethers: usize,
+
     /// Number of Rayon worker threads (default: all logical cores; output is 100% deterministic)
     #[arg(short = 't', long = "threads")]
     threads: Option<usize>,
@@ -179,6 +191,9 @@ fn main() -> Result<()> {
         bail!("--min-dist ({mn}) must be strictly less than --max-dist ({mx})");
     }
 
+    if cli.max_component_tethers == 0 {
+        bail!("--max-component-tethers must be >= 1");
+    }
     if !cli.able_k.is_finite() || cli.able_k <= 0.0 {
         bail!("--able-k must be finite and > 0, got {}", cli.able_k);
     }
@@ -209,6 +224,9 @@ fn main() -> Result<()> {
     cfg.deconvolve.max_dist_bp = cli.max_dist_bp;
     cfg.deconvolve.quarantine_sv = !cli.no_sv_quarantine;
     cfg.deconvolve.filter_spikes = !cli.no_spike_filter;
+    cfg.deconvolve.multiscale_psf = cli.multiscale_psf;
+    cfg.deconvolve.hybrid_pedestal = !cli.no_hybrid_pedestal;
+    cfg.deconvolve.max_tethers_per_component = cli.max_component_tethers;
     cfg.deconvolve.able_k = cli.able_k;
     cfg.scaling.capture_len_bp = cli.capture_len_bp;
 

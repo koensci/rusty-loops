@@ -1474,7 +1474,8 @@ struct FlankStats {
 }
 
 /// Shared, mathematically symmetric 1D directional stripe profiler (`(v_base, gamma)` joint LRT
-/// with `>= 55%` shaft continuity and top-25% focal-dot trimming so E-P checkerboards cannot fake stripes).
+/// with locally-trimmed `>= 60%` shaft continuity above `1.15x` and top-25% focal-dot trimming so
+/// dense E-P microcompartment rows cannot fake continuous extrusion stripes).
 #[allow(clippy::too_many_arguments)]
 fn fit_stripe_1d_profile(
     rows: &[(f64, f64, f64, f64)], // (y, bg_no_v, basis_no_v, phi)
@@ -1490,31 +1491,74 @@ fn fit_stripe_1d_profile(
         return (0.0, v_cur);
     }
     // Check shaft continuity on resolution-invariant `~5 kb` blocks over the proximal intra-TAD shaft
-    // (`d <= 300 kb`, before strong opposing barriers) so long `lambda` (e.g., WAPL depletion) never
-    // dilutes continuity with empty distal Mb stretches while isolated E-P dots still fail!
-    let cont_slice = if n_cont_rows >= 5 {
-        &rows[..n_cont_rows.min(rows.len())]
+    // (`d <= min(2*lambda, 200 kb)`, before strong opposing barriers) AFTER locally trimming genuine
+    // multi-count focal-dot outliers (`y >= 2 && y > 2*mu0`, capped at 30% of proximal bins), and
+    // requiring `sy > 1.15 * sm` on `>= 60%` of trimmed blocks. Single-photon sparse `1 kb` counts
+    // (`y == 1`) and moderate `+40%` continuous stripe bins are never trimmed, while punctate E-P
+    // focal dots (`2x–10x`) are cleanly stripped so flat inter-dot baselines cannot fake stripes.
+    let cont_len = if n_cont_rows >= 5 {
+        n_cont_rows.min(rows.len())
     } else {
-        rows
+        rows.len()
     };
+    let mut cont_z: Vec<(f64, usize)> = (0..cont_len)
+        .filter_map(|idx| {
+            let (y, bg_nv, _, _) = rows[idx];
+            let mu0 = v_base * bg_nv;
+            let z = (y - mu0) / (mu0 + 1.0).sqrt();
+            if y >= 2.0 && y > 2.0 * mu0 && z >= 2.5 {
+                Some((z, idx))
+            } else {
+                None
+            }
+        })
+        .collect();
+    cont_z.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let blk = cont_block_bins.max(1);
+    let n_blks_raw = cont_len.div_ceil(blk);
+    let mut blk_kept: Vec<usize> = (0..n_blks_raw)
+        .map(|b| ((b + 1) * blk).min(cont_len) - b * blk)
+        .collect();
+    let n_cont_trim = ((cont_len * 3) / 10).min(cont_len.saturating_sub(4));
+    let mut cont_trimmed = vec![false; cont_len];
+    let mut n_did_trim = 0usize;
+    for &(_, idx) in &cont_z {
+        if n_did_trim >= n_cont_trim {
+            break;
+        }
+        let bi = idx / blk;
+        if blk >= 2 && blk_kept[bi] <= 1 {
+            continue;
+        }
+        cont_trimmed[idx] = true;
+        blk_kept[bi] = blk_kept[bi].saturating_sub(1);
+        n_did_trim += 1;
+    }
+
     let mut n_blk_pos = 0usize;
     let mut n_blk_tot = 0usize;
-    for chunk in cont_slice.chunks(blk) {
+    let mut b_start = 0usize;
+    while b_start < cont_len {
+        let b_end = (b_start + blk).min(cont_len);
         let mut sy = 0.0;
         let mut sm = 0.0;
-        for &(y, bg_nv, _, _) in chunk {
+        for idx in b_start..b_end {
+            if cont_trimmed[idx] {
+                continue;
+            }
+            let (y, bg_nv, _, _) = rows[idx];
             sy += y;
             sm += v_base * bg_nv;
         }
         if sm > 0.0 {
             n_blk_tot += 1;
-            if sy > sm {
+            if sy > 1.15 * sm {
                 n_blk_pos += 1;
             }
         }
+        b_start = b_end;
     }
-    if n_blk_tot < 4 || (n_blk_pos as f64) / (n_blk_tot as f64) < 0.55 {
+    if n_blk_tot < 4 || (n_blk_pos as f64) / (n_blk_tot as f64) < 0.60 {
         return (0.0, v_cur);
     }
     let mut z_pairs: Vec<(f64, usize)> = rows
@@ -2447,5 +2491,87 @@ mod tests {
         // 4. Visibility gauge `mean log(v) == 0` on valid bins.
         let mean_log_v = m.v.iter().map(|x| x.ln()).sum::<f64>() / (n as f64);
         assert!(mean_log_v.abs() < 1e-10, "mean_log_v={mean_log_v}");
+    }
+
+    #[test]
+    fn punctate_ep_hub_row_is_not_absorbed_as_1d_stripe() {
+        // 160 bins at 1 kb (`160 kb`): promoter at bin 30 has 6 strong focal E-P dots at
+        // j = 42, 54, 66, 78, 90, 102 (each with a sharp ±1-bin halo) over a flat 1.0x baseline.
+        // Because inter-dot baseline is flat once focal dots are locally trimmed, the 1D stripe
+        // solver must NOT falsely absorb this E-P hub row as a continuous extrusion stripe.
+        let n = 160usize;
+        let max_d = 90usize;
+        let ep_targets = [42usize, 54, 66, 78, 90, 102];
+        let mut triplets = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let mut mu = 80.0 * d.powf(-1.05);
+                for &t in &ep_targets {
+                    let l1 = i.abs_diff(30) + j.abs_diff(t);
+                    if l1 <= 1 {
+                        let boost = if l1 == 0 { 6.0 } else { 2.5 };
+                        mu *= boost;
+                    }
+                }
+                let y = mu.round().max(0.0) as f32;
+                if y > 0.0 {
+                    triplets.push((i as u32, j as u32, y));
+                }
+            }
+        }
+        let mat = BandMatrix::from_triplets("chrEP".into(), (n as u64) * 1_000, 1_000, n, max_d, &triplets);
+        let mask = BinMask::from_valid(vec![true; n], 1_000);
+        let bundle = ChromBundle {
+            matrix: mat,
+            mask,
+            coarse_cis: None,
+        };
+        let m = fit_model_1d(&bundle, &Model1DConfig::default());
+        assert_eq!(
+            m.gamma_right[30], 0.0,
+            "punctate E-P hub row must not be absorbed as a 1D extrusion stripe, got {}",
+            m.gamma_right[30]
+        );
+    }
+
+    #[test]
+    fn sparse_1kb_poisson_real_stripe_survives_trimmed_continuity_gate() {
+        // Sparse `1 kb` regime (`mu0 ~ 0.20`, real `2.5x` continuous stripe `mu_stripe ~ 0.50`
+        // across 100 bins): `P(y >= 1) ~ 39%` so unconditional top-30% trimming would erase most
+        // photons, whereas outlier-gated (`y >= 2 && y > 2*mu0`) trimming preserves single photons!
+        let mut st = 1337u64;
+        let mut next_u = || -> f64 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st as f64) / (u64::MAX as f64)
+        };
+        let mut sample_pois = |lam: f64| -> f64 {
+            let l = (-lam).exp();
+            let mut k = 0u32;
+            let mut p = 1.0f64;
+            loop {
+                k += 1;
+                p *= next_u().max(1e-15);
+                if p <= l {
+                    return (k - 1) as f64;
+                }
+            }
+        };
+        let rows: Vec<(f64, f64, f64, f64)> = (0..100)
+            .map(|k| {
+                let d = (k + 4) as f64;
+                let bg = 1.2;
+                let basis = 1.5 * (d / 20.0).powf(-0.2) * (-d / 120.0).exp();
+                let y = sample_pois(bg + 2.0 * basis);
+                (y, bg, basis, 0.05)
+            })
+            .collect();
+        let (gamma, _) = fit_stripe_1d_profile(&rows, 100, 1.0, 1.0, 20.0, 20.0, 4.0, 5);
+        assert!(
+            gamma > 0.0,
+            "sparse 1 kb continuous real stripe must survive trimmed continuity gate, got gamma={gamma}"
+        );
     }
 }

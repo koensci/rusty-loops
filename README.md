@@ -1,8 +1,8 @@
-# rusty-loops
+# loris (`rusty-loops`, `v0.1.0` Experimental Proof-of-Concept)
 
-Pure-Rust, CPU-only, bit-deterministic biophysical deconvolution engine for ultra-high-resolution chromatin **loops, directional extrusion stripes, barrier impedances, cohesin processivity ($\lambda$), global $P(s)$ loop scale, and enhancer–promoter microcompartments** (200 bp – 10 kb Micro-C, RCMC, and deep Hi-C).
+Pure-Rust, CPU-only, bit-deterministic **mixed biophysical + local-2D deconvolution engine** for ultra-high-resolution chromatin **loops, directional extrusion stripes, barrier impedances, cohesin processivity ($\lambda$), global $P(s)$ loop scale, AbLE looping probabilities, and enhancer–promoter microcompartments** (500 bp – 10 kb Micro-C, RCMC, and deep Hi-C).
 
-See [PROPOSAL.md](PROPOSAL.md), [PROPOSAL_V4.md](PROPOSAL_V4.md), and [PLAN_V4_1_REMEDIATION.md](PLAN_V4_1_REMEDIATION.md) for the design history, mathematical specifications, and validation gates. (Current crate version: `0.0.1` pre-release.)
+See [BLOGPOST.md](BLOGPOST.md) for the full write-up, explanatory schematics (`docs/figures/`), standard-tool benchmarks (`cooltools`, `Mustache 1.3.3`, `Stripenn 1.1.65.22`, `rusty-hiccups`), 9-variant ablation study, and the `0.0.1 → 0.1.0` mixed-model upgrade. Design history lives in [PROPOSAL.md](PROPOSAL.md), [PROPOSAL_V4.md](PROPOSAL_V4.md), and [PLAN_V4_1_REMEDIATION.md](PLAN_V4_1_REMEDIATION.md).
 
 ## Quick Start
 
@@ -20,7 +20,7 @@ cargo build --release
   --sv-out sv_blocks.bedpe \
   --max-dist 2000000 -t 8 -v
 
-# Run unit & property tests (28 tests: Prony adjoint, fBm hubs, P(s) scaling, Z_1kb, I/O, determinism)
+# Run unit & property tests (30 tests: Prony adjoint, sparse/punctate stripes, fBm hubs, P(s) scaling, Z_1kb, I/O, determinism)
 cargo test --workspace
 
 # Run the pure-Rust decorrelated 3D off-lattice Langevin bead-spring polymer benchmark
@@ -39,7 +39,26 @@ cargo run --release --example polymer3d_bench
   - `ps_scaling`: Analytical $P(s)$ log-derivative global extrusion summary (`--scaling-out`, `global_loop_scale_bp`, two-sided `[10 kb, s_peak)` prominence `>= 0.12 / 0.12`, full `[max(2*res, 2 kb), s_peak)` short-scale dip scan with Hi-C-regime `>= 8 kb` loop-density gating), analytic tail-bridged 1-kb cis normalizer `Z_1kb`, and streaming `Z_1kb`-normalized genome-wide pooling (`GENOME` row reports median per-chrom `z_1kb`).
 - `crates/rusty-loops-cli`: Thin `clap` CLI streaming one chromosome at a time (including per-chromosome streamed `--barriers-out` and `--stripes-out`), `-o -` stdout support with `stderr` tracing, and validated parameters (`--fdr`, `--z-init`, `--min-summit-fold`, `--barrier-l1-z`, `--stripe-l1-z`, `--lp-bp`, `--able-k`, `--capture-len-bp`).
 
-## Verified Benchmarks (`0.0.1` Pre-Release, Apple Silicon, `-t 8`)
+## Verified Benchmarks (`v0.1.0` Mixed Model & Standard-Tool Comparisons, Apple Silicon, `-t 8`)
+
+### 0. Standard-Tool & `0.0.1 → 0.1.0` Mixed-Model Summary
+
+- **4DN HFFc6 `1 kb` (`chr2+chr17` vs `4DNFI32J1C6W`, `±5 kb`):**
+  - **`loris 0.1.0` (Mixed Model):** **`19.2 s`**, `1.23 GB`, `n = 10,561` — **`Multi>=2` F1 = `48.85%`** (`P = 43.9%`, `R = 55.1%`, **`+7.7 pp` precision / `+3.2 pp` F1** vs `0.0.1`), **`AnyAb` F1 = `33.97%`**, matched top-`3,419` **`Multi>=2` P = `69.9%` / F1 = `43.89%`** (**#1 of all 4 callers**), `hub_size >= 3` CV AUROC `0.693 → 0.714` (`+0.021`).
+  - `loris 0.0.1` *(pure 1D+PSF)*: `24.8 s`, `1.21 GB`, `n = 14,681` — `Multi>=2` F1 = `45.62%` (`P = 36.2%`, `R = 61.7%`), `AnyAb` F1 = `32.97%`.
+  - `rusty-hiccups` (`p=5, w=10`): `3.14 s`, `1.56 GB`, `n = 3,490` — `Multi>=2` F1 = `42.64%` (`P = 66.3%`, `R = 31.4%`), `AnyAb` F1 = `29.13%`.
+  - `cooltools dots` Python API (`p=5, w=10`): `363.3 s` (**19× slower**), `3.53 GB`, `n = 3,419` — `Multi>=2` F1 = `41.36%`, `AnyAb` F1 = `28.43%`.
+  - `Mustache 1.3.3` (`pt < 0.05` / `< 0.10`): `1,838.8 s` (**96× slower**), `6.98 GB`, `n = 3,665 / 4,395` — `Multi>=2` F1 = `40.94% / 40.53%`, `AnyAb` F1 = `30.70% / 31.66%`.
+- **Targeted RCMC `WT_BR1` (`chr5+chr8` vs `MicrocompartmentLoops_PlusMin1kb.bedpe`):**
+  - `500 bp`: `loris 0.1.0` **`8.46 s`** / `248 MB` (`±3 kb` P=`61.5%` F1=`43.75%`, `±5 kb` **P=`72.0%` (`+5.8 pp` vs `0.0.1`)** F1=`51.80%`) vs `cooltools` API `859.4 s` / `2.18 GB` (`±5 kb` F1=`59.41%`, **101× slower**) and `rusty-hiccups` `0.67 s` / `116 MB` (`±5 kb` F1=`61.88%`).
+  - `1 kb`: `loris 0.1.0` `3.56 s` / `130 MB` (`±3 kb` P=`60.8%` F1=`35.27%`, `±5 kb` F1=`42.70%`; `49.89%` with `--stripe-l1-z 1e6`) vs `cooltools` API `295.5 s` (`48.26%`), `rusty-hiccups` `0.25 s` (`54.41%`), and `Mustache 1.3.3` `497.1 s` (`64.59%`).
+- **Directional 1D Stripes vs `Stripenn 1.1.65.22` (`-n 8`):**
+  - `HFF chr2 10 kb`: `loris 0.1.0` **`1.18 s` / `155 MB`** (`n = 870`, `67.6%` CTCF, `85.5%` JASPAR strand, `n_unamb = 69`) vs `Stripenn` `52.14 s` / `9.56 GB` (`n = 210`, `77.6%` CTCF, `86.7%` strand, `n_unamb = 15`) — **44× faster, 63× less RAM**. At `1 kb`, `loris 0.1.0` achieves `90.2%` CTCF and **`100.0%` (`32/32`) strand concordance**.
+  - Depth-matched `GSE178982 chr1 5 kb`: `loris` **`1.21 s` / `156 MB`** (`184 → 1`, **`99.5%` collapse**) vs `Stripenn` `104.94 s` / **`18.7 GB`** (`158 → 12`, `92.4%` collapse) — **87× faster, 123× less RAM**.
+- **$P(s)$ Scaling vs `cooltools expected-cis`:** agrees within `3–11%` across HFF `1 kb`/`10 kb`, `RAD21-UT`, `WAPL-UT`, and `WAPL-AID`, while cleanly flagging `RAD21-AID` as having no cohesin shoulder (`0 bp`, `shoulder = false`).
+- **TAD Barriers vs `cooltools insulation` (`HFF chr2`):** parity at `1 kb` (`38.4%` vs `38.1%` CTCF, **5.5× faster**, **2.8× less RAM**); `cooltools insulation` (`100 kb` Li) leads at `10 kb` (`81.9%` vs `61.5%` matched-K CTCF).
+- **SV Quarantine on Rearranged Cancer Map (`ENCODE A673 10 kb`, 24 chroms):** flags `526` rearrangement blocks and quarantines **`477` spurious loops** (`17,919` vs `18,396`, whole genome in `35.7 s` / `588 MB`), with zero recall loss on diploid HFF/RCMC.
+- **9-Variant Ablation Study (`BLOGPOST.md`):** disabling 1D barriers drops HFF `1 kb` F1 `-5.7 pp` and inflates `RAD21-UT` `2 kb` calls `+44%`; disabling multi-tether OMP collapses RCMC F1 `4×`; AbLE `abs_loop_prob` holds `0.83×` (`5 kb / 2 kb`, $\rho = 0.83$) and `1.22×` (`30%` thinning, $\rho = 0.86$) vs raw summit O/E drifting `0.57×` and `1.62×`; `loris 0.1.0` raises depth-matched `GSE178982` `2 kb` `pi_ext` AUROC `0.7139 → 0.7309` and cuts `polymer3d_bench` WT FPs by `45%` (`11 → 6`, `F1 = 0.75`, `0` pure-null FPs, `100%` recall).
 
 All `GSE178982` comparisons below are **strictly depth-matched** via exact binomial pixel thinning (`RAD21-AID` thinned to `RAD21-UT` cis contact count at `p_keep = 0.330` at 2 kb / `0.337` at 5 kb; `WAPL-AID` thinned to `WAPL-UT` at `p_keep = 0.430` / `0.424`) with identical `--max-dist` across callers. All strata and unfavorable metrics are reported transparently.
 

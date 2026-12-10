@@ -24,6 +24,6 @@ hdf5-c = ["rusty-loops-core/hdf5-c"]
 anyhow.workspace = true
 clap.workspace = true
 rayon.workspace = true
-rusty-loops-core = { version = "0.0.1", path = "../rusty-loops-core", default-features = false }
+rusty-loops-core = { version = "0.1.0", path = "../rusty-loops-core", default-features = false }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

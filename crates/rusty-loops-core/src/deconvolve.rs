@@ -21,6 +21,13 @@ use crate::psf::{
     nb_weighted_sum_saddlepoint_sf, norm_sf, psf_taper_radius_bins, sidak_adjust,
 };
 
+#[inline]
+fn multiscale_lp_bounds(lp_bp: f64) -> (f64, f64) {
+    let lo = (lp_bp * 0.35).max(100.0).min(lp_bp);
+    let hi = (lp_bp * 2.2).min(10_000.0).max(lp_bp);
+    (lo, hi)
+}
+
 /// Configuration for 2D biophysical deconvolution and hypothesis testing.
 #[derive(Debug, Clone)]
 pub struct DeconvolveConfig {
@@ -41,6 +48,10 @@ pub struct DeconvolveConfig {
     pub quarantine_sv: bool,
     /// Enable deviance-split polymer halo-consistency 1-bin spike filter (`true`).
     pub filter_spikes: bool,
+    /// Enable adaptive 3-scale Rouse-bridge PSF selection (`{0.35x, 1.0x, 2.2x} * lp_bp`) during OMP refinement (`true`).
+    pub multiscale_psf: bool,
+    /// Enable hybrid post-OMP 2D local pedestal (7-of-8 trimmed Donut + residual Lower-Left quadrant, `true`).
+    pub hybrid_pedestal: bool,
     /// AbLE absolute looping probability calibration factor (`0.25` default for fixed `R_able = 5 kb` circle).
     pub able_k: f64,
 }
@@ -57,6 +68,8 @@ impl Default for DeconvolveConfig {
             max_tethers_per_component: 256,
             quarantine_sv: true,
             filter_spikes: true,
+            multiscale_psf: false,
+            hybrid_pedestal: true,
             able_k: 0.25,
         }
     }
@@ -211,7 +224,23 @@ pub fn deconvolve_chrom(
     // 2. Empirical Genomic-Control spatial-correlation variance calibration (`tau_spatial >= 1.0`).
     // Directly measures `Var_null(Z_PSF)` on ~2,000 deterministic background PSF windows so spatially
     // correlated 3D polymer / Micro-C pixels never inflate LRTs or break nominal BH-FDR control!
+    // When `multiscale_psf` is enabled, calibrate each physical stiffness scale `[0.35x, 1.0x, 2.2x]`
+    // separately so broader `2.2x` kernels never get anti-conservative p-values from `1.0x` `tau`.
     let tau_spatial = estimate_psf_spatial_inflation(mat, mask, model, &sv_mask, min_d, max_d, cfg);
+    let tau_scales = if cfg.multiscale_psf {
+        let (lp_lo, lp_hi) = multiscale_lp_bounds(cfg.psf.lp_bp);
+        let mut cfg_lo = cfg.clone();
+        cfg_lo.psf.lp_bp = lp_lo;
+        let mut cfg_hi = cfg.clone();
+        cfg_hi.psf.lp_bp = lp_hi;
+        [
+            estimate_psf_spatial_inflation(mat, mask, model, &sv_mask, min_d, max_d, &cfg_lo),
+            tau_spatial,
+            estimate_psf_spatial_inflation(mat, mask, model, &sv_mask, min_d, max_d, &cfg_hi),
+        ]
+    } else {
+        [tau_spatial, tau_spatial, tau_spatial]
+    };
 
     // 3. Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + unconditional resolution-invariant `M_eff`.
     let d_min_cell = ((cfg.psf.lp_bp / (res.max(1) as f64)).round() as usize).max(1);
@@ -267,7 +296,7 @@ pub fn deconvolve_chrom(
                 min_d,
                 max_d,
                 omp_sep,
-                tau_spatial,
+                tau_scales,
                 cfg,
             )
         })
@@ -351,7 +380,9 @@ pub fn deconvolve_chrom(
             if !has_overlap_nb[idx] || call.pre_pedestal_f <= 0.0 {
                 return None;
             }
-            let supp = build_psf_support(call.bin1 as usize, call.bin2 as usize, model, &cfg.psf);
+            let mut psf_t = cfg.psf;
+            psf_t.lp_bp = call.lp_bp;
+            let supp = build_psf_support(call.bin1 as usize, call.bin2 as usize, model, &psf_t);
             let mut mp = HashMap::with_capacity(supp.len());
             for e in supp {
                 mp.insert((e.i, e.j), call.pre_pedestal_f * e.unit_mu);
@@ -1048,7 +1079,7 @@ fn build_overlap_components(seeds: &[SeedCandidate]) -> Vec<Vec<usize>> {
     }
 
     let max_r = seeds.iter().map(|s| s.r_bins).max().unwrap_or(4);
-    let cell = (2 * max_r).max(1);
+    let cell = (2 * max_r + 4).max(1);
     let mut grid: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     for (idx, s) in seeds.iter().enumerate() {
         grid.entry((s.a / cell, s.b / cell)).or_default().push(idx);
@@ -1065,8 +1096,9 @@ fn build_overlap_components(seeds: &[SeedCandidate]) -> Vec<Vec<usize>> {
                             continue;
                         }
                         let o = &seeds[other];
-                        // Include `+ 2` snapping margin so `+-1`-bin shifts can never overlap across components.
-                        let reach = s.r_bins + o.r_bins + 2;
+                        // Include `+ 4` snapping margin so `+-1`-bin shifts (plus any `+1` radius
+                        // rounding step) can never overlap across components.
+                        let reach = s.r_bins + o.r_bins + 4;
                         if s.a.abs_diff(o.a) <= reach && s.b.abs_diff(o.b) <= reach {
                             union(&mut parent, idx, other);
                         }
@@ -1100,12 +1132,17 @@ struct RawLoopCall {
     halo_deviance_frac: f64,
     component_tethers: usize,
     pre_pedestal_f: f64,
+    lp_bp: f64,
 }
 
 struct ActiveTether {
     a: usize,
     b: usize,
     f: f64,
+    lp_bp: f64,
+    /// Scale index into `tau_scales` (`0 = 0.35x`, `1 = 1.0x`, `2 = 2.2x`).
+    scale_idx: usize,
+    r_bins: usize,
     supp: Vec<PsfEntry>,
     /// Indices into the component's dense pixel universe.
     pix_idx: Vec<usize>,
@@ -1176,9 +1213,10 @@ fn solve_component_omp(
     min_d: usize,
     max_d: usize,
     d_min_cell: usize,
-    tau_spatial: f64,
+    tau_scales: [f64; 3],
     cfg: &DeconvolveConfig,
 ) -> CompOmpOutput {
+    let tau_spatial = tau_scales[1];
     let inv_sqrt_tau = 1.0 / tau_spatial.max(1.0).sqrt();
     // Sort seeds by descending `z_psf` for greedy OMP proposal.
     let mut ordered = seeds.to_vec();
@@ -1276,6 +1314,9 @@ fn solve_component_omp(
             a: cand.a,
             b: cand.b,
             f: 0.0,
+            lp_bp: cfg.psf.lp_bp,
+            scale_idx: 1,
+            r_bins: cand.r_bins,
             supp,
             pix_idx,
         });
@@ -1325,6 +1366,7 @@ fn solve_component_omp(
 
         let mut best_pos = (cur_a, cur_b);
         let mut best_ll = f64::NEG_INFINITY;
+        let mut cur_ll = f64::NEG_INFINITY;
         let mut best_supp_opt: Option<Vec<PsfEntry>> = None;
         let mut best_f = cur_f;
 
@@ -1374,7 +1416,10 @@ fn solve_component_omp(
                     &u.phi,
                     &u.tether_mu,
                 );
-                if ll_gain > best_ll {
+                if da == 0 && db == 0 {
+                    cur_ll = ll_gain;
+                }
+                if ll_gain > best_ll || (da == 0 && db == 0 && ll_gain == best_ll) {
                     best_ll = ll_gain;
                     best_pos = (na, nb);
                     best_f = f_hat;
@@ -1383,16 +1428,84 @@ fn solve_component_omp(
             }
         }
 
-        if let Some(best_supp) = best_supp_opt
-            && best_pos != (cur_a, cur_b)
-        {
-            let (clean_supp, new_pix) = u.register_support(&best_supp, mat, model, sv_mask);
-            if !clean_supp.is_empty() {
-                active[t_idx].a = best_pos.0;
-                active[t_idx].b = best_pos.1;
+        if let Some(best_supp) = best_supp_opt {
+            if best_pos != (cur_a, cur_b) {
+                let (clean_supp, new_pix) = u.register_support(&best_supp, mat, model, sv_mask);
+                if !clean_supp.is_empty() {
+                    let s_bp = ((best_pos.1 - best_pos.0) as f64) * (mat.resolution as f64);
+                    active[t_idx].a = best_pos.0;
+                    active[t_idx].b = best_pos.1;
+                    active[t_idx].f = best_f;
+                    active[t_idx].lp_bp = cfg.psf.lp_bp;
+                    active[t_idx].scale_idx = 1;
+                    active[t_idx].r_bins = psf_taper_radius_bins(s_bp, mat.resolution, &cfg.psf);
+                    active[t_idx].supp = clean_supp;
+                    active[t_idx].pix_idx = new_pix;
+                }
+            } else {
                 active[t_idx].f = best_f;
-                active[t_idx].supp = clean_supp;
-                active[t_idx].pix_idx = new_pix;
+            }
+        }
+
+        // Exact baseline log-likelihood at the active tether's actual post-snap position.
+        let base_ll = if (active[t_idx].a, active[t_idx].b) == best_pos {
+            best_ll
+        } else {
+            cur_ll
+        };
+
+        // Adaptive 3-scale Rouse-bridge PSF selection (`0.35x` sharp E-P, `1.0x` default, `2.2x` broad CTCF)
+        // at the snapped summit, comparing both flanking scales symmetrically against the per-scale
+        // spatially-calibrated threshold `base_ll + max(tau_scales[s_idx], tau_spatial, 1.0)` (note
+        // `psf_taper_radius_bins` is scale-invariant so `r_bins` stays synchronized with `build_overlap_components`).
+        if cfg.multiscale_psf && base_ll.is_finite() {
+            let sa = active[t_idx].a;
+            let sb = active[t_idx].b;
+            let (lp_lo, lp_hi) = multiscale_lp_bounds(cfg.psf.lp_bp);
+            let mut scale_best_ll = f64::NEG_INFINITY;
+            let mut scale_best_f = active[t_idx].f;
+            let mut scale_best_lp = active[t_idx].lp_bp;
+            let mut scale_best_idx = active[t_idx].scale_idx;
+            let mut scale_best_supp: Option<Vec<PsfEntry>> = None;
+            for (s_idx, lp_cand) in [(0usize, lp_lo), (2usize, lp_hi)] {
+                if (lp_cand - cfg.psf.lp_bp).abs() < 1e-6 {
+                    continue;
+                }
+                let mut psf_s = cfg.psf;
+                psf_s.lp_bp = lp_cand;
+                let supp_s = build_psf_support(sa, sb, model, &psf_s);
+                if supp_s.is_empty() {
+                    continue;
+                }
+                let (f_s, ll_s) = fit_single_tether_gain(
+                    mat,
+                    model,
+                    sv_mask,
+                    &supp_s,
+                    &u.map,
+                    &u.y,
+                    &u.mu0,
+                    &u.phi,
+                    &u.tether_mu,
+                );
+                let req = base_ll + tau_scales[s_idx].max(tau_spatial).max(1.0);
+                if ll_s > req && ll_s > scale_best_ll && f_s > 0.0 {
+                    scale_best_ll = ll_s;
+                    scale_best_f = f_s;
+                    scale_best_lp = lp_cand;
+                    scale_best_idx = s_idx;
+                    scale_best_supp = Some(supp_s);
+                }
+            }
+            if let Some(supp_s) = scale_best_supp {
+                let (clean_supp, new_pix) = u.register_support(&supp_s, mat, model, sv_mask);
+                if !clean_supp.is_empty() {
+                    active[t_idx].f = scale_best_f;
+                    active[t_idx].lp_bp = scale_best_lp;
+                    active[t_idx].scale_idx = scale_best_idx;
+                    active[t_idx].supp = clean_supp;
+                    active[t_idx].pix_idx = new_pix;
+                }
             }
         }
         let f_now = active[t_idx].f;
@@ -1550,20 +1663,21 @@ fn solve_component_omp(
         }
     }
 
-    // --- Per-Tether 8-Octant + 4-Axis Symmetric Ridge Pedestal `alpha_loc(a, b) >= 1.0` ---
-    // 1. Groups the outer ring (`r_max < L1 <= r_max + r_ring`) into 8 octants and pools the lower
-    //    5 of 8 octants to absorb flat unmodeled sub-TAD / compartment sheets without self-masking hubs.
-    // 2. Also checks `min(+arm, -arm)` along all 4 continuous 1D ridge axes (Horizontal, Vertical,
-    //    same-distance Diagonal, and Anti-Diagonal fountain): a continuous ridge/stripe elevates BOTH
-    //    opposite arms simultaneously, whereas a focal loop, a clustered E-P neighbor on one side, or
-    //    a TAD/stripe terminus corner elevates at most ONE arm (`min(+arm, -arm) ~ 1.0`)!
+    // --- Per-Tether Hybrid 2D Local Pedestal `alpha_loc(a, b) >= 1.0` ---
+    // 1. Groups the outer ring (`r_max < L1 <= r_max + r_ring`) into 8 octants using neighbor-tether-
+    //    subtracted residuals `y_no_nb` (7-of-8 trimmed Donut when `hybrid_pedestal=true`, else 5-of-8).
+    // 2. When `hybrid_pedestal=true` and `s_bp >= 15 kb` (avoiding `< 5 kb` oligonucleosome compaction),
+    //    also checks the strictly interior Lower-Left (`di > 0 && dj < 0`) quadrant on `y_no_nb`—
+    //    excluding both `di == 0` and `dj == 0` extrusion-stripe crosshairs for exact transpose symmetry!
+    // 3. Also checks `min(+arm, -arm)` along all 4 continuous 1D ridge axes (Horizontal, Vertical,
+    //    same-distance Diagonal, and Anti-Diagonal fountain).
     let r_ring = (3_000u64.div_ceil(mat.resolution.max(1)) as usize).clamp(2, 5);
     let compute_alpha_loc = |t: &ActiveTether| -> f64 {
         let a = t.a;
         let b = t.b;
         let d_ab = b - a;
         let s_bp = (d_ab as f64) * (mat.resolution as f64);
-        let r_max = psf_taper_radius_bins(s_bp, mat.resolution, &cfg.psf);
+        let r_max = t.r_bins;
         let r_outer = r_max + r_ring;
         let r_scan = r_outer + 2;
         let i_lo = a.saturating_sub(r_scan);
@@ -1573,6 +1687,8 @@ fn solve_component_omp(
 
         let mut oct_obs = [0.0f64; 8];
         let mut oct_mu0 = [0.0f64; 8];
+        let mut ll_int_obs = 0.0f64;
+        let mut ll_int_mu0 = 0.0f64;
         // 4 symmetric ridge axes: [H+, H-, V+, V-, Diag+, Diag-, Anti+, Anti-]
         // For H and V, subtract other deconvolved active tethers (`u.tether_mu`) outside `r_max + 1`
         // so clustered E-P checkerboards NEVER self-mask while continuous unmodeled stripes are absorbed!
@@ -1634,6 +1750,12 @@ fn solve_component_omp(
                     };
                     oct_obs[oct] += y_no_nb;
                     oct_mu0[oct] += m0;
+                    // Strictly interior Lower-Left quadrant (`di > 0 && dj < 0`), excluding both
+                    // `di == 0` (rightward stripe) and `dj == 0` (leftward stripe) axes!
+                    if di > 0 && dj < 0 {
+                        ll_int_obs += y_no_nb;
+                        ll_int_mu0 += m0;
+                    }
                 }
                 // Narrow horizontal & vertical ridge arms strictly beyond `r_max + 1`, with neighbor
                 // focal tethers subtracted so dense E-P checkerboards never self-mask.
@@ -1670,7 +1792,13 @@ fn solve_component_omp(
         }
         let mut alpha = if octs.len() >= 4 {
             octs.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
-            let keep = ((octs.len() * 5).div_ceil(8)).min(octs.len());
+            let keep = if cfg.hybrid_pedestal {
+                // Trimmed Donut (7-of-8 octants on neighbor-subtracted residuals): absorbs flat 2D
+                // microcompartment patches while still resisting 1 un-deconvolved neighboring octant.
+                (octs.len() - 1).max(4)
+            } else {
+                ((octs.len() * 5).div_ceil(8)).min(octs.len())
+            };
             let mut r_obs = 0.0;
             let mut r_mu = 0.0;
             for &(_, y, m0) in &octs[..keep] {
@@ -1685,6 +1813,15 @@ fn solve_component_omp(
         } else {
             1.0
         };
+
+        // Hybrid Lower-Left (`LL`) quadrant pedestal (`di > 0 && dj < 0`, strictly interior)
+        // evaluated on post-OMP neighbor-subtracted residuals `y_no_nb` for `s_bp >= 15 kb`:
+        // absorbs TAD-corner and 2D microcompartment square interiors just like HiCCUPS `E_LL`,
+        // without stripe-axis asymmetry, near-diagonal `<5 kb` compaction bias, or E-P self-masking.
+        if cfg.hybrid_pedestal && s_bp >= 15_000.0 && ll_int_mu0 >= 3.0 {
+            let a_ll = ((ll_int_obs + 3.0) / (ll_int_mu0 + 3.0)).clamp(1.0, 12.0);
+            alpha = alpha.max(a_ll);
+        }
 
         // Symmetric `min(+arm, -arm)` ridge absorption across H, V, Diag, and short-range AntiDiag.
         for axis in 0..4 {
@@ -1773,13 +1910,7 @@ fn solve_component_omp(
     // For multi-tether components, temporarily fix `f_t = 0` and re-optimize overlapping neighbor
     // tethers `f_{-ab}` under H0 so shoulder satellites cannot inflate LRT via frozen nuisances!
     let comp_size = active_final.len();
-    let radii: Vec<usize> = active_final
-        .iter()
-        .map(|t| {
-            let s_bp = ((t.b - t.a) as f64) * (mat.resolution as f64);
-            psf_taper_radius_bins(s_bp, mat.resolution, &cfg.psf)
-        })
-        .collect();
+    let radii: Vec<usize> = active_final.iter().map(|t| t.r_bins).collect();
     let mut out = Vec::new();
 
     for idx in 0..comp_size {
@@ -1960,19 +2091,21 @@ fn solve_component_omp(
             }
         }
 
-        // Spatial-correlation Genomic-Control calibrated LRT (`lrt / tau_spatial`).
-        let lrt_cal = lrt / tau_spatial.max(1.0);
+        // Per-scale spatial-correlation Genomic-Control calibrated LRT (`lrt / tau_scale`).
+        let tau_t = tau_scales[active_final[idx].scale_idx].max(1.0);
+        let lrt_cal = lrt / tau_t;
         let p_raw = if support_mu_null >= 15.0 {
             half_chi2_sf(lrt_cal)
         } else {
             let p_sp = nb_weighted_sum_saddlepoint_sf(&sp_w, &sp_mu, &sp_phi, s_obs);
-            if tau_spatial > 1.05 {
+            if tau_t > 1.05 {
                 p_sp.max(half_chi2_sf(lrt_cal))
             } else {
                 p_sp
             }
         };
-        let p_cal = sidak_adjust(p_raw, 9);
+        let n_trials = if cfg.multiscale_psf { 11 } else { 9 };
+        let p_cal = sidak_adjust(p_raw, n_trials);
 
         out.push(RawLoopCall {
             bin1: a as u32,
@@ -1987,6 +2120,7 @@ fn solve_component_omp(
             halo_deviance_frac: halo_frac,
             component_tethers: comp_size,
             pre_pedestal_f: pre_pedestal_f_final[idx],
+            lp_bp: active_final[idx].lp_bp,
         });
     }
 
@@ -2063,7 +2197,17 @@ fn fit_single_tether_gain(
         vals.push((y, mu_base, phi, e.unit_mu));
     }
 
-    let mut f = 0.0f64;
+    let (mut sum_y, mut sum_m, mut sum_u) = (0.0, 0.0, 0.0);
+    for &(y, mu_base, _, u) in &vals {
+        sum_y += y;
+        sum_m += mu_base;
+        sum_u += u;
+    }
+    let mut f = if sum_u > 1e-12 {
+        ((sum_y - sum_m) / sum_u).max(0.0)
+    } else {
+        0.0
+    };
     for _ in 0..5 {
         let mut g = 0.0;
         let mut h = 0.0;
@@ -2076,13 +2220,17 @@ fn fit_single_tether_gain(
         if h <= 1e-18 {
             break;
         }
-        let step = (g / h).clamp(-10.0 * f.max(1.0), 25.0);
+        let lim = 10.0 * f.max(2.5);
+        let step = (g / h).clamp(-lim, lim);
         f = (f + 0.85 * step).max(0.0);
     }
 
     let mut ll_gain = 0.0;
     for &(y, mu_base, phi, u) in &vals {
         ll_gain += nb_loglik_kernel(y, mu_base + f * u, phi) - nb_loglik_kernel(y, mu_base, phi);
+    }
+    if ll_gain <= 0.0 {
+        return (0.0, 0.0);
     }
     (f, ll_gain)
 }
