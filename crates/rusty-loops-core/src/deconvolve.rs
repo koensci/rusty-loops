@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use tracing::debug;
 
+use crate::hub_network::ChromHubCache;
 use crate::matrix::{BandMatrix, BinMask};
 use crate::model1d::{Model1D, nb_loglik_kernel};
 use crate::psf::{
@@ -28,19 +29,19 @@ pub struct DeconvolveConfig {
     pub min_dist_bp: Option<u64>,
     /// Maximum interaction distance in bp (`None` = use `matrix.max_dist_bins * resolution`).
     pub max_dist_bp: Option<u64>,
-    /// Initial matched-filter z-score threshold for candidate proposal (`3.2`).
+    /// Initial matched-filter z-score threshold for candidate proposal (`3.5`).
     pub z_init: f64,
     /// Target Benjamini–Hochberg FDR (`0.05` default, `0.1` for relaxed discovery).
     pub fdr: f64,
     /// Minimum fold enrichment at the summit `(a, b)` over `mu_bg_stripe` (`1.5`).
     pub min_summit_fold: f64,
-    /// Maximum active tethers allowed per single connected PSF-overlap component (`64`).
+    /// Maximum active tethers allowed per single connected PSF-overlap component (`256`).
     pub max_tethers_per_component: usize,
     /// Enable post-1D-barrier SV breakpoint quarantine (`true`).
     pub quarantine_sv: bool,
     /// Enable deviance-split polymer halo-consistency 1-bin spike filter (`true`).
     pub filter_spikes: bool,
-    /// AbLE absolute looping probability calibration factor (`0.25` default for cosine-tapered PSF).
+    /// AbLE absolute looping probability calibration factor (`0.25` default for fixed `R_able = 5 kb` circle).
     pub able_k: f64,
 }
 
@@ -95,11 +96,12 @@ pub struct BiophysicalLoop {
     pub support_mu_null: f64,
     /// Fitted depth-invariant relative contact occupancy index `f_ab >= 0` (anchored at `s_ref = 5 kb`).
     pub rel_occupancy: f64,
-    /// 1D-predicted convergent extrusion corner contribution `f_ab^ext`.
+    /// Summit-disjoint extrusion-attributed occupancy `pi_ext * rel_occupancy`.
     pub extrusion_pred: f64,
-    /// Mechanistic extrusion attribution `pi_ext = min(1, f_ext / f_ab)` in `[0, 1]`.
+    /// Summit-disjoint extrusion-context score `pi_ext` in `[0, 1]` (combining convergent barriers,
+    /// directional stripes, local TAD-corner insulation step, and inward-vs-outward arm asymmetry).
     pub extrusion_fraction: f64,
-    /// Affinity / RAD21-independent excess occupancy `f_aff = max(0, f_ab - f_ext)`.
+    /// Affinity / extrusion-independent excess occupancy `(1 - pi_ext) * rel_occupancy`.
     pub affinity_occupancy: f64,
     /// Conditional leave-one-tether-out likelihood-ratio deviance `Lambda_ab`.
     pub lrt: f64,
@@ -129,6 +131,8 @@ pub struct DeconvolveOutput {
     pub m_eff: usize,
     pub n_candidates: usize,
     pub n_spikes_rejected: usize,
+    /// Lightweight pre-measured hub patch cache for exact post-global-BH-FDR re-annotation.
+    pub hub_cache: Option<ChromHubCache>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,7 +171,7 @@ impl SvMask {
 pub fn deconvolve_chrom(
     mat: &BandMatrix,
     mask: &BinMask,
-    model: &mut Model1D,
+    model: &Model1D,
     cfg: &DeconvolveConfig,
 ) -> DeconvolveOutput {
     let n = mat.n_bins;
@@ -193,6 +197,7 @@ pub fn deconvolve_chrom(
             m_eff: 0,
             n_candidates: 0,
             n_spikes_rejected: 0,
+            hub_cache: None,
         };
     }
 
@@ -231,6 +236,7 @@ pub fn deconvolve_chrom(
             m_eff,
             n_candidates: 0,
             n_spikes_rejected: 0,
+            hub_cache: None,
         };
     }
 
@@ -248,7 +254,7 @@ pub fn deconvolve_chrom(
 
     // 5. Solve each connected component independently in parallel via active-set NB OMP +
     //    `+-1`-bin coordinate snapping + profile leave-one-tether-out LRT + spike excision.
-    let per_comp: Vec<(Vec<RawLoopCall>, usize)> = components
+    let per_comp: Vec<CompOmpOutput> = components
         .into_par_iter()
         .map(|comp_indices| {
             let comp_seeds: Vec<SeedCandidate> = comp_indices.iter().map(|&idx| seeds[idx]).collect();
@@ -269,9 +275,13 @@ pub fn deconvolve_chrom(
 
     let mut raw_calls = Vec::new();
     let mut n_spikes_rejected = 0usize;
-    for (calls, spikes) in per_comp {
+    let mut spike_clamps: HashMap<(u32, u32), f64> = HashMap::new();
+    for (calls, spikes, clamps) in per_comp {
         raw_calls.extend(calls);
         n_spikes_rejected += spikes;
+        for (si, sj, val) in clamps {
+            spike_clamps.insert((si, sj), val);
+        }
     }
 
     if raw_calls.is_empty() {
@@ -281,6 +291,7 @@ pub fn deconvolve_chrom(
             m_eff,
             n_candidates,
             n_spikes_rejected,
+            hub_cache: None,
         };
     }
 
@@ -291,63 +302,203 @@ pub fn deconvolve_chrom(
     let p_vals: Vec<f64> = raw_calls.iter().map(|c| c.p_value).collect();
     let q_vals = benjamini_hochberg_meff(&p_vals, m_eff);
 
-    // 6. Calibrate global extrusion-corner attribution scalars `(kappa_bb, kappa_sb)` on significant calls
-    //    so `extrusion_fraction = min(1, f_ext / f_ab)` is on the exact same `rel_occupancy` scale!
-    calibrate_extrusion_attribution(&raw_calls, &q_vals, model, cfg.fdr);
+    // 6. Compute summit-disjoint extrusion-context scores `pi_ext` AND fixed physical-radius
+    //    AbLE excess `I_able` (`R_able = 5 kb`) in parallel across surviving `q <= fdr` loops.
+    //    Computing `I_able` on surviving loops guarantees rejected/uncalled OMP shoulder ghosts
+    //    never steal excess mass from real loops while still preventing double-counting in dense hubs.
+    let surviving: Vec<(RawLoopCall, f64)> = raw_calls
+        .into_iter()
+        .zip(q_vals)
+        .filter(|&(_, q)| q <= cfg.fdr)
+        .collect();
 
-    let mut loops = Vec::new();
-    for (call, q) in raw_calls.into_iter().zip(q_vals) {
-        if q > cfg.fdr {
-            continue;
-        }
-        let a = call.bin1 as usize;
-        let b = call.bin2 as usize;
-        let pi_ext = compute_extrusion_fraction(mat, mask, model, a, b, max_d, &cfg.psf);
-        let f_ext = pi_ext * call.rel_occupancy;
-        let f_aff = ((1.0 - pi_ext) * call.rel_occupancy).max(0.0);
+    const R_ABLE_BP: f64 = 5_000.0;
+    let res_f = res.max(1) as f64;
+    let r_able_bins = (R_ABLE_BP / res_f).floor() as usize;
+    let r_able_sq = R_ABLE_BP * R_ABLE_BP;
+    let max_psf_r = cfg.psf.max_r_bins;
+    let reach_bins = r_able_bins + max_psf_r;
 
-        let s1 = (call.bin1 as u64) * res;
-        let e1 = (s1 + res).min(mat.chrom_len_bp);
-        let s2 = (call.bin2 as u64) * res;
-        let e2 = (s2 + res).min(mat.chrom_len_bp);
+    // Identify surviving loops that overlap at least one other surviving loop's `R_able = 5 kb` circle
+    // and precompute their PSF supports once (90%+ of loops are isolated -> zero extra PSF work!).
+    let has_overlap_nb: Vec<bool> = (0..surviving.len())
+        .into_par_iter()
+        .map(|idx| {
+            let a = surviving[idx].0.bin1 as usize;
+            let b = surviving[idx].0.bin2 as usize;
+            let lo_bin = a.saturating_sub(reach_bins) as u32;
+            let hi_bin = (a + reach_bins) as u32;
+            let start = surviving.partition_point(|(c, _)| c.bin1 < lo_bin);
+            for (k, (other, _)) in surviving.iter().enumerate().skip(start) {
+                if other.bin1 > hi_bin {
+                    break;
+                }
+                if k != idx
+                    && (other.bin1 as usize).abs_diff(a) <= reach_bins
+                    && (other.bin2 as usize).abs_diff(b) <= reach_bins
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect();
 
-        let abs_loop_prob = if model.z_1kb > 1e-12 {
-            (cfg.able_k * call.integrated_excess / model.z_1kb).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+    let surv_supps: Vec<Option<HashMap<(u32, u32), f64>>> = surviving
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (call, _))| {
+            if !has_overlap_nb[idx] || call.pre_pedestal_f <= 0.0 {
+                return None;
+            }
+            let supp = build_psf_support(call.bin1 as usize, call.bin2 as usize, model, &cfg.psf);
+            let mut mp = HashMap::with_capacity(supp.len());
+            for e in supp {
+                mp.insert((e.i, e.j), call.pre_pedestal_f * e.unit_mu);
+            }
+            Some(mp)
+        })
+        .collect();
 
-        loops.push(BiophysicalLoop {
-            chrom: mat.chrom.clone(),
-            start1: s1,
-            end1: e1,
-            start2: s2,
-            end2: e2,
-            bin1: call.bin1,
-            bin2: call.bin2,
-            summit_obs: call.summit_obs,
-            summit_mu0: call.summit_mu0,
-            support_obs: call.support_obs,
-            support_mu_null: call.support_mu_null,
-            rel_occupancy: call.rel_occupancy,
-            extrusion_pred: f_ext,
-            extrusion_fraction: pi_ext,
-            affinity_occupancy: f_aff,
-            lrt: call.lrt,
-            p_value: call.p_value,
-            q_value: q,
-            halo_deviance_frac: call.halo_deviance_frac,
-            component_tethers: call.component_tethers,
-            abs_loop_prob,
-            direct_fraction: 1.0,
-            direct_spring_k: 0.0,
-            hub_size: 2,
-        });
-    }
+    let mut loops: Vec<BiophysicalLoop> = (0..surviving.len())
+        .into_par_iter()
+        .map(|idx| {
+            let (ref call, q) = surviving[idx];
+            let a = call.bin1 as usize;
+            let b = call.bin2 as usize;
+            let pi_ext = compute_extrusion_fraction(mat, mask, model, a, b, max_d, &cfg.psf);
+            let f_ext = pi_ext * call.rel_occupancy;
+            let f_aff = ((1.0 - pi_ext) * call.rel_occupancy).max(0.0);
+
+            // Collect overlapping surviving neighbor indices (if any) for pre-pedestal hub subtraction.
+            let mut nb_ids: Vec<usize> = Vec::new();
+            if has_overlap_nb[idx] {
+                let lo_bin = a.saturating_sub(reach_bins) as u32;
+                let hi_bin = (a + reach_bins) as u32;
+                let start = surviving.partition_point(|(c, _)| c.bin1 < lo_bin);
+                for (k, (other, _)) in surviving.iter().enumerate().skip(start) {
+                    if other.bin1 > hi_bin {
+                        break;
+                    }
+                    if k != idx
+                        && surv_supps[k].is_some()
+                        && (other.bin1 as usize).abs_diff(a) <= reach_bins
+                        && (other.bin2 as usize).abs_diff(b) <= reach_bins
+                    {
+                        nb_ids.push(k);
+                    }
+                }
+            }
+
+            let mut i_able_signed = 0.0f64;
+            let able_i_lo = a.saturating_sub(r_able_bins);
+            let able_i_hi = (a + r_able_bins).min(mat.n_bins - 1);
+            let able_j_lo = b.saturating_sub(r_able_bins);
+            let able_j_hi = (b + r_able_bins).min(mat.n_bins - 1);
+            for ri in able_i_lo..=able_i_hi {
+                if !mask.valid[ri] {
+                    continue;
+                }
+                let vi = model.v[ri];
+                if vi <= 0.0 {
+                    continue;
+                }
+                let di_bp = ((ri as isize - a as isize) as f64) * res_f;
+                let di_sq = di_bp * di_bp;
+                let (cols, cnts) = mat.row_slice(ri);
+                let mut p = cols.partition_point(|&c| (c as usize) < able_j_lo);
+                for rj in able_j_lo..=able_j_hi {
+                    while p < cols.len() && (cols[p] as usize) < rj {
+                        p += 1;
+                    }
+                    let raw_y = if p < cols.len() && (cols[p] as usize) == rj {
+                        cnts[p] as f64
+                    } else {
+                        0.0
+                    };
+                    if rj <= ri {
+                        continue;
+                    }
+                    let d = rj - ri;
+                    if d < model.ignore_diags || d > max_d || !mask.valid[rj] {
+                        continue;
+                    }
+                    let vj = model.v[rj];
+                    if vj <= 0.0 || sv_mask.is_flagged(ri, rj) {
+                        continue;
+                    }
+                    let is_summit = ri == a && rj == b;
+                    if !is_summit && (vi < 0.20 || vj < 0.20) {
+                        continue;
+                    }
+                    let dj_bp = ((rj as isize - b as isize) as f64) * res_f;
+                    if di_sq + dj_bp * dj_bp > r_able_sq + 1e-6 && !is_summit {
+                        continue;
+                    }
+                    let key = (ri as u32, rj as u32);
+                    let y_val = spike_clamps.get(&key).copied().unwrap_or(raw_y);
+                    let mut other_mu = 0.0f64;
+                    for &nk in &nb_ids {
+                        if let Some(ref mp) = surv_supps[nk]
+                            && let Some(&mu_k) = mp.get(&key)
+                        {
+                            other_mu += mu_k;
+                        }
+                    }
+                    let mu_bg = model.mu_bg_stripe(ri, rj);
+                    let vv_safe = if is_summit { (vi * vj).max(0.05) } else { vi * vj };
+                    i_able_signed += (y_val - mu_bg - other_mu) / vv_safe;
+                }
+            }
+            let integrated_excess = i_able_signed.max(0.0);
+
+            let s1 = (call.bin1 as u64) * res;
+            let e1 = (s1 + res).min(mat.chrom_len_bp);
+            let s2 = (call.bin2 as u64) * res;
+            let e2 = (s2 + res).min(mat.chrom_len_bp);
+
+            let abs_loop_prob = if model.z_1kb > 1e-12 {
+                (cfg.able_k * integrated_excess / model.z_1kb).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            BiophysicalLoop {
+                chrom: mat.chrom.clone(),
+                start1: s1,
+                end1: e1,
+                start2: s2,
+                end2: e2,
+                bin1: call.bin1,
+                bin2: call.bin2,
+                summit_obs: call.summit_obs,
+                summit_mu0: call.summit_mu0,
+                support_obs: call.support_obs,
+                support_mu_null: call.support_mu_null,
+                rel_occupancy: call.rel_occupancy,
+                extrusion_pred: f_ext,
+                extrusion_fraction: pi_ext,
+                affinity_occupancy: f_aff,
+                lrt: call.lrt,
+                p_value: call.p_value,
+                q_value: q,
+                halo_deviance_frac: call.halo_deviance_frac,
+                component_tethers: call.component_tethers,
+                abs_loop_prob,
+                direct_fraction: 1.0,
+                direct_spring_k: 0.0,
+                hub_size: 2,
+            }
+        })
+        .collect();
 
     // 7. Per-hub fBm Gaussian polymer network inversion (separates direct tethers from
     //    transitive polymer-mediated bystander triangles before `BandMatrix` is dropped).
-    crate::hub_network::annotate_hub_network(mat, mask, model, &mut loops);
+    let hub_cache = if loops.is_empty() {
+        None
+    } else {
+        Some(crate::hub_network::annotate_hub_network(mat, mask, model, &mut loops))
+    };
 
     DeconvolveOutput {
         loops,
@@ -355,6 +506,7 @@ pub fn deconvolve_chrom(
         m_eff,
         n_candidates,
         n_spikes_rejected,
+        hub_cache,
     }
 }
 
@@ -939,7 +1091,7 @@ struct RawLoopCall {
     p_value: f64,
     halo_deviance_frac: f64,
     component_tethers: usize,
-    integrated_excess: f64,
+    pre_pedestal_f: f64,
 }
 
 struct ActiveTether {
@@ -1001,6 +1153,9 @@ impl ComponentUniverse {
     }
 }
 
+type SpikeClamp = (u32, u32, f64);
+type CompOmpOutput = (Vec<RawLoopCall>, usize, Vec<SpikeClamp>);
+
 /// Solve a single connected PSF-overlap component via forward-backward active-set NB OMP,
 /// `+-1`-bin discrete coordinate snapping, leave-one-out conditional LRT, and deviance-split spike filter.
 #[allow(clippy::too_many_arguments)]
@@ -1015,7 +1170,7 @@ fn solve_component_omp(
     d_min_cell: usize,
     tau_spatial: f64,
     cfg: &DeconvolveConfig,
-) -> (Vec<RawLoopCall>, usize) {
+) -> CompOmpOutput {
     let inv_sqrt_tau = 1.0 / tau_spatial.max(1.0).sqrt();
     // Sort seeds by descending `z_psf` for greedy OMP proposal.
     let mut ordered = seeds.to_vec();
@@ -1145,7 +1300,7 @@ fn solve_component_omp(
     }
 
     if active.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, Vec::new());
     }
 
     // --- `+-1`-Bin Discrete Coordinate Snapping ---
@@ -1253,7 +1408,7 @@ fn solve_component_omp(
         }
     });
     if active.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, Vec::new());
     }
 
     // --- Pre-LRT 1-Bin Technical Spike Detection & Pixel Excision ---
@@ -1261,9 +1416,10 @@ fn solve_component_omp(
     // (`u.y[pid] = u.mu0[pid]`) + re-polish remaining tethers so a rejected spike's OMP residual
     // can NEVER generate a distance-3 halo ghost loop on a neighboring pixel!
     let mut spikes_rejected = 0usize;
+    let mut excised_spikes: Vec<(u32, u32, f64)> = Vec::new();
     if cfg.filter_spikes {
         let mut is_spike = vec![false; active.len()];
-        let mut spike_pids: Vec<usize> = Vec::new();
+        let mut spike_pids: Vec<(usize, u32, u32)> = Vec::new();
         for (ti, t) in active.iter().enumerate() {
             let a = t.a;
             let b = t.b;
@@ -1324,10 +1480,17 @@ fn solve_component_omp(
                 0.0
             };
             let halo_mu_expected = (f_center * halo_unit_sum).max(halo_mu_tether);
+            // At coarse resolutions (`> 2.5 kb`), a genuine 1–2 kb E-P loop legitimately concentrates
+            // most excess into one bin; only reject when flanking halo excess is non-positive (`<= 0`).
+            let halo_excess_cap = if mat.resolution <= 2_500 {
+                0.25 * halo_mu_expected
+            } else {
+                0.0
+            };
             if lrt > 0.0
                 && halo_frac < 0.1
                 && halo_mu_expected >= 3.0
-                && halo_bg_excess < 0.25 * halo_mu_expected
+                && halo_bg_excess <= halo_excess_cap
             {
                 let halo_mu_full = halo_mu_null + halo_mu_expected;
                 let avg_phi = halo_phi_w / (halo_mu_null + halo_mu_tether).max(1e-12);
@@ -1345,14 +1508,15 @@ fn solve_component_omp(
                     is_spike[ti] = true;
                     spikes_rejected += 1;
                     if let Some(cp) = center_pid {
-                        spike_pids.push(cp);
+                        spike_pids.push((cp, t.a as u32, t.b as u32));
                     }
                 }
             }
         }
         if spikes_rejected > 0 {
-            for cp in spike_pids {
+            for (cp, si, sj) in spike_pids {
                 u.y[cp] = u.mu0[cp];
+                excised_spikes.push((si, sj, u.mu0[cp]));
             }
             let mut clean = Vec::with_capacity(active.len());
             for (ti, t) in active.into_iter().enumerate() {
@@ -1362,7 +1526,7 @@ fn solve_component_omp(
             }
             active = clean;
             if active.is_empty() {
-                return (Vec::new(), spikes_rejected);
+                return (Vec::new(), spikes_rejected, excised_spikes);
             }
             u.tether_mu.fill(0.0);
             for t in &active {
@@ -1373,7 +1537,7 @@ fn solve_component_omp(
             fit_active_tethers_nb(&mut active, &u.y, &u.mu0, &u.phi, &mut u.tether_mu, 8);
             active.retain(|t| t.f > 1e-8);
             if active.is_empty() {
-                return (Vec::new(), spikes_rejected);
+                return (Vec::new(), spikes_rejected, excised_spikes);
             }
         }
     }
@@ -1460,7 +1624,7 @@ fn solve_component_omp(
                         (false, false, true) => 6,
                         (false, false, false) => 7,
                     };
-                    oct_obs[oct] += y;
+                    oct_obs[oct] += y_no_nb;
                     oct_mu0[oct] += m0;
                 }
                 // Narrow horizontal & vertical ridge arms strictly beyond `r_max + 1`, with neighbor
@@ -1544,8 +1708,13 @@ fn solve_component_omp(
         }
     }
     if kept_active.is_empty() {
-        return (Vec::new(), spikes_rejected);
+        return (Vec::new(), spikes_rejected, excised_spikes);
     }
+
+    // Snapshot pre-pedestal tether amplitudes before `alpha_loc` inflation so fixed-radius
+    // AbLE integration (`I_able`) subtracts overlapping neighbor tethers on the exact same
+    // un-pedestaled scale as `model.mu_bg_stripe`.
+    let pre_pedestal_f: Vec<f64> = kept_active.iter().map(|t| t.f).collect();
 
     // Apply per-pixel local pedestal `alpha_pix` (weighted by covering surviving tethers) and re-polish.
     let mut alpha_pix_sum = vec![0.0f64; u.mu0.len()];
@@ -1576,21 +1745,20 @@ fn solve_component_omp(
         fit_active_tethers_nb(&mut kept_active, &u.y, &u.mu0, &u.phi, &mut u.tether_mu, 8);
     }
 
-    let mut active_final: Vec<ActiveTether> = kept_active
-        .into_iter()
-        .filter(|t| {
-            if t.f > 1e-8 {
-                true
-            } else {
-                for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
-                    u.tether_mu[pid] = (u.tether_mu[pid] - t.f * e.unit_mu).max(0.0);
-                }
-                false
+    let mut active_final: Vec<ActiveTether> = Vec::with_capacity(kept_active.len());
+    let mut pre_pedestal_f_final: Vec<f64> = Vec::with_capacity(kept_active.len());
+    for (t, f_pre) in kept_active.into_iter().zip(pre_pedestal_f) {
+        if t.f > 1e-8 {
+            active_final.push(t);
+            pre_pedestal_f_final.push(f_pre);
+        } else {
+            for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
+                u.tether_mu[pid] = (u.tether_mu[pid] - t.f * e.unit_mu).max(0.0);
             }
-        })
-        .collect();
+        }
+    }
     if active_final.is_empty() {
-        return (Vec::new(), spikes_rejected);
+        return (Vec::new(), spikes_rejected, excised_spikes);
     }
 
     // --- True Profile Leave-One-Tether-Out Conditional LRT ---
@@ -1645,7 +1813,6 @@ fn solve_component_omp(
         let mut ll_full_center = 0.0;
         let mut ll_full_halo = 0.0;
         let mut support_obs = 0.0;
-        let mut integrated_excess = 0.0;
         let mut halo_obs = 0.0;
         let mut halo_mu0_bg = 0.0;
         let mut halo_mu_tether = 0.0;
@@ -1660,10 +1827,6 @@ fn solve_component_omp(
             let mu_f = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
             let ll_f = nb_loglik_kernel(y, mu_f, phi);
             support_obs += y;
-            let vv = model.v[e.i as usize] * model.v[e.j as usize];
-            if vv > 1e-18 {
-                integrated_excess += f_hat * (e.unit_mu / vv);
-            }
             if e.i as usize == a && e.j as usize == b {
                 ll_full_center += ll_f;
             } else {
@@ -1770,10 +1933,15 @@ fn solve_component_omp(
 
         // Post-pedestal spike safety check (in case pedestal raised `mu0` exposing a residual 1-bin spike).
         let halo_bg_excess = halo_obs - halo_mu0_bg;
+        let post_halo_cap = if mat.resolution <= 2_500 {
+            0.25 * halo_mu_tether
+        } else {
+            0.0
+        };
         if cfg.filter_spikes
             && halo_frac < 0.1
             && halo_mu_tether >= 3.0
-            && halo_bg_excess < 0.25 * halo_mu_tether
+            && halo_bg_excess <= post_halo_cap
         {
             let halo_mu_full = halo_mu_null + halo_mu_tether;
             let z_deficit = (halo_mu_full - halo_obs) / halo_var_full.max(1e-12).sqrt();
@@ -1809,11 +1977,11 @@ fn solve_component_omp(
             p_value: p_cal,
             halo_deviance_frac: halo_frac,
             component_tethers: comp_size,
-            integrated_excess,
+            pre_pedestal_f: pre_pedestal_f_final[idx],
         });
     }
 
-    (out, spikes_rejected)
+    (out, spikes_rejected, excised_spikes)
 }
 
 /// Joint active-set projected Newton-coordinate updates on `f_t >= 0` for all active tethers in a component.
@@ -1910,12 +2078,14 @@ fn fit_single_tether_gain(
     (f, ll_gain)
 }
 
-/// Compute scale-free, summit-disjoint biophysical extrusion attribution `pi_ext in [0, 1]`
+/// Compute scale-free, summit-disjoint extrusion-context score `pi_ext in [0, 1]`
 /// for focal loop `(a, b)` combining three independent non-summit signatures of loop extrusion:
 /// 1. 1D convergent barrier & L1 directional stripe collision `(x_bb, x_sb)` (`±10 kb` / `±5 kb`).
-/// 2. Local 2D TAD-corner insulation step (`O/E(LL)` inside `[a, b]` vs cross-boundary `UL`/`LR`).
+/// 2. Local 2D TAD-corner insulation step (`O/E(LL)` inside `[a, b]` vs cross-boundary `UL`/`LR`),
+///    using 100% of sparse CSR nonzeros, compartment-corrected `poly_rate`, and NB delta-method SE.
 /// 3. Anchor-matched inward-vs-outward extrusion arm asymmetry (`a -> inside` vs `<- a`, and
-///    `inside <- b` vs `b ->`), strictly outside the summit PSF so `f_ab` / `LRT` never leaks in.
+///    `inside <- b` vs `b ->`), strictly outside the summit PSF using 100% of sparse CSR nonzeros,
+///    row-outer scans, compartment-corrected `poly_rate`, and NB delta-method SE.
 fn compute_extrusion_fraction(
     mat: &BandMatrix,
     mask: &BinMask,
@@ -1940,128 +2110,202 @@ fn compute_extrusion_fraction(
     let r_excl = psf_taper_radius_bins(s_bp, res, psf_cfg).max(1) + 1;
     let q_bins = ((35_000u64 / res) as usize)
         .clamp(2, 40)
-        .min(d_bins.saturating_sub(r_excl) / 2);
+        .min(d_bins.saturating_sub(2 * r_excl) / 2);
     let mut e_corner = 0.0f64;
     if s_bp >= 20_000.0 && q_bins >= 2 && a >= r_excl + q_bins && b + r_excl + q_bins < mat.n_bins {
-        // Compute distance-normalized `O/E` in LL (inside [a, b]), UL (crossing a), and LR (crossing b).
-        let box_oe = |i0: usize, i1: usize, j0: usize, j1: usize| -> (f64, f64) {
-            let mut obs = 0.0;
-            let mut exp = 0.0;
-            let step = ((i1 - i0) / 8).max(1);
-            let mut ri = i0;
-            while ri < i1 {
+        // Compute compartment-corrected `(obs, exp, sum_phi_mu2)` in box `[i0..i1) x [j0..j1)`
+        // summing 100% of sparse CSR nonzeros for `obs` and exact (or valid-grid area-weighted)
+        // `vi * vj * model.poly_rate(ri, rj)` for the smooth `exp` / NB overdispersion denominator.
+        let box_oe = |i0: usize, i1: usize, j0: usize, j1: usize| -> (f64, f64, f64) {
+            let mut obs = 0.0f64;
+            let mut valid_rows: Vec<usize> = Vec::with_capacity(i1 - i0);
+            for ri in i0..i1 {
+                if !mask.valid[ri] || model.v[ri] <= 0.0 {
+                    continue;
+                }
+                valid_rows.push(ri);
+                let (cols, cnts) = mat.row_slice(ri);
+                let mut p = cols.partition_point(|&c| (c as usize) < j0);
+                while p < cols.len() {
+                    let rj = cols[p] as usize;
+                    if rj >= j1 {
+                        break;
+                    }
+                    if rj > ri && rj - ri <= max_d && mask.valid[rj] && model.v[rj] > 0.0 {
+                        obs += cnts[p] as f64;
+                    }
+                    p += 1;
+                }
+            }
+            if valid_rows.is_empty() {
+                return (obs, 0.0, 0.0);
+            }
+            let mut valid_cols: Vec<usize> = Vec::with_capacity(j1 - j0);
+            for rj in j0..j1 {
+                if mask.valid[rj] && model.v[rj] > 0.0 {
+                    valid_cols.push(rj);
+                }
+            }
+            if valid_cols.is_empty() {
+                return (obs, 0.0, 0.0);
+            }
+            let mut exp = 0.0f64;
+            let mut sum_phi_mu2 = 0.0f64;
+            for &ri in &valid_rows {
                 let vi = model.v[ri];
-                if mask.valid[ri] && vi > 0.0 {
-                    let (cols, cnts) = mat.row_slice(ri);
-                    let mut p = cols.partition_point(|&c| (c as usize) < j0);
-                    let mut rj = j0;
-                    while rj < j1 {
-                        while p < cols.len() && (cols[p] as usize) < rj {
-                            p += 1;
-                        }
-                        if rj > ri && rj - ri <= max_d && mask.valid[rj] && model.v[rj] > 0.0 {
-                            let y = if p < cols.len() && (cols[p] as usize) == rj {
-                                cnts[p] as f64
-                            } else {
-                                0.0
-                            };
-                            let d = rj - ri;
-                            let m_base = vi * model.v[rj] * model.p0[d].max(1e-12);
-                            obs += y;
-                            exp += m_base;
-                        }
-                        rj += step;
+                for &rj in &valid_cols {
+                    if rj > ri && rj - ri <= max_d {
+                        let d = rj - ri;
+                        let mu = vi * model.v[rj] * model.poly_rate(ri, rj).max(1e-12);
+                        exp += mu;
+                        sum_phi_mu2 += model.phi_at(d) * mu * mu;
                     }
                 }
-                ri += step;
             }
-            (obs, exp)
+            (obs, exp, sum_phi_mu2)
         };
-        let (ll_y, ll_e) = box_oe(a + r_excl, a + r_excl + q_bins, b - r_excl - q_bins, b - r_excl);
-        let (ul_y, ul_e) = box_oe(a - r_excl - q_bins, a - r_excl, b - r_excl - q_bins, b - r_excl);
-        let (lr_y, lr_e) = box_oe(a + r_excl, a + r_excl + q_bins, b + r_excl, b + r_excl + q_bins);
+        let (ll_y, ll_e, ll_pm2) =
+            box_oe(a + r_excl, a + r_excl + q_bins, b - r_excl - q_bins, b - r_excl);
+        let (ul_y, ul_e, ul_pm2) =
+            box_oe(a - r_excl - q_bins, a - r_excl, b - r_excl - q_bins, b - r_excl);
+        let (lr_y, lr_e, lr_pm2) =
+            box_oe(a + r_excl, a + r_excl + q_bins, b + r_excl, b + r_excl + q_bins);
         if ll_e >= 2.0 && (ul_e + lr_e) >= 4.0 {
             let r_ll = (ll_y + 1.0) / (ll_e + 1.0);
-            let r_cross = (ul_y + lr_y + 2.0) / (ul_e + lr_e + 2.0);
+            let cross_y = ul_y + lr_y;
+            let cross_e = ul_e + lr_e;
+            let r_cross = (cross_y + 2.0) / (cross_e + 2.0);
             let log_step = (r_ll / r_cross.max(1e-9)).ln();
-            // Subtract ~1 SE noise floor so random fluctuations stay 0.0.
-            let se = (1.0 / (ll_y + 1.0) + 1.0 / (ul_y + lr_y + 2.0)).sqrt();
+            // Scale-consistent NB delta-method SE: Var(ln(Y+c)) ≈ 1/(y+c) + sum(phi*mu^2)/(e+c)^2.
+            let var_ll = 1.0 / (ll_y + 1.0) + ll_pm2 / ((ll_e + 1.0) * (ll_e + 1.0));
+            let var_cross =
+                1.0 / (cross_y + 2.0) + (ul_pm2 + lr_pm2) / ((cross_e + 2.0) * (cross_e + 2.0));
+            let se = (var_ll + var_cross).sqrt();
             e_corner = (log_step - 1.5 * se).clamp(0.0, 2.5);
         }
     }
 
     // 3. Anchor-matched inward-vs-outward extrusion arm asymmetry along `[a ± w_arm]` and `[b ± w_arm]`
-    //    over identical genomic distance range `[d_lo ..= d_hi]` (canceling anchor visibility `v_a`, `v_b`!).
+    //    over identical genomic distance range `[d_lo ..= d_hi]` (canceling anchor visibility `v_a`, `v_b`!),
+    //    using 100% of sparse CSR nonzeros via fused lockstep row-outer scans and `poly_rate`.
     let mut e_inward = 0.0f64;
     let d_lo = ((10_000u64 / res) as usize).clamp(model.ignore_diags + 1, 20);
     let d_hi = ((150_000u64 / res) as usize)
         .min(d_bins.saturating_sub(r_excl + 2))
-        .min(max_d);
-    if d_hi >= d_lo + 4 && a >= d_hi && b + d_hi < mat.n_bins {
+        .min(max_d)
+        .min(a)
+        .min(mat.n_bins.saturating_sub(1 + b));
+    if d_hi >= d_lo + 4 {
         let w_arm = ((4_000u64 / res) as usize).clamp(0, 4);
-        let arm_step = ((d_hi - d_lo) / 16).max(1);
-        let mut in_a_y = 0.0;
-        let mut in_a_e = 0.0;
-        let mut out_a_y = 0.0;
-        let mut out_a_e = 0.0;
-        for ai in a.saturating_sub(w_arm)..=(a + w_arm).min(mat.n_bins - 1) {
-            let va = model.v[ai];
-            if !mask.valid[ai] || va <= 0.0 {
-                continue;
-            }
-            let mut d = d_lo;
-            while d <= d_hi {
-                if ai + d < mat.n_bins && mask.valid[ai + d] && model.v[ai + d] > 0.0 {
-                    let e = va * model.v[ai + d] * model.p0[d].max(1e-12);
-                    // Cap single-pixel spike/dot contribution at `4 * e + 2` so focal E-P dots can't fake a stripe!
-                    let y = mat.get(ai, ai + d).min(4.0 * e + 2.0);
-                    in_a_y += y;
-                    in_a_e += e;
+        let n_bins = mat.n_bins;
+
+        // Rightward arm from anchor rows `[anch_lo ..= anch_hi]` to `rj in [ri + d_lo ..= ri + d_hi]`.
+        let scan_right_arm = |anch_lo: usize, anch_hi: usize| -> (f64, f64, f64) {
+            let mut y_sum = 0.0f64;
+            let mut e_sum = 0.0f64;
+            let mut pm2_sum = 0.0f64;
+            for ri in anch_lo..=anch_hi {
+                let vi = model.v[ri];
+                if !mask.valid[ri] || vi <= 0.0 {
+                    continue;
                 }
-                if ai >= d && mask.valid[ai - d] && model.v[ai - d] > 0.0 {
-                    let e = va * model.v[ai - d] * model.p0[d].max(1e-12);
-                    let y = mat.get(ai - d, ai).min(4.0 * e + 2.0);
-                    out_a_y += y;
-                    out_a_e += e;
+                let j_lo = ri + d_lo;
+                let j_hi = (ri + d_hi).min(n_bins - 1);
+                if j_lo > j_hi {
+                    continue;
                 }
-                d += arm_step;
-            }
-        }
-        let mut in_b_y = 0.0;
-        let mut in_b_e = 0.0;
-        let mut out_b_y = 0.0;
-        let mut out_b_e = 0.0;
-        for bi in b.saturating_sub(w_arm)..=(b + w_arm).min(mat.n_bins - 1) {
-            let vb = model.v[bi];
-            if !mask.valid[bi] || vb <= 0.0 {
-                continue;
-            }
-            let mut d = d_lo;
-            while d <= d_hi {
-                if bi >= d && mask.valid[bi - d] && model.v[bi - d] > 0.0 {
-                    let e = vb * model.v[bi - d] * model.p0[d].max(1e-12);
-                    let y = mat.get(bi - d, bi).min(4.0 * e + 2.0);
-                    in_b_y += y;
-                    in_b_e += e;
+                // Fused lockstep CSR + dense scan so `poly_rate` is evaluated only once per valid pixel.
+                let (cols, cnts) = mat.row_slice(ri);
+                let mut p = cols.partition_point(|&c| (c as usize) < j_lo);
+                for rj in j_lo..=j_hi {
+                    while p < cols.len() && (cols[p] as usize) < rj {
+                        p += 1;
+                    }
+                    let y = if p < cols.len() && (cols[p] as usize) == rj {
+                        let v = cnts[p] as f64;
+                        p += 1;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let vj = model.v[rj];
+                    if mask.valid[rj] && vj > 0.0 {
+                        let e = vi * vj * model.poly_rate(ri, rj).max(1e-12);
+                        if y > 0.0 {
+                            y_sum += y.min(4.0 * e + 2.0);
+                        }
+                        e_sum += e;
+                        pm2_sum += model.phi_at(rj - ri) * e * e;
+                    }
                 }
-                if bi + d < mat.n_bins && mask.valid[bi + d] && model.v[bi + d] > 0.0 {
-                    let e = vb * model.v[bi + d] * model.p0[d].max(1e-12);
-                    let y = mat.get(bi, bi + d).min(4.0 * e + 2.0);
-                    out_b_y += y;
-                    out_b_e += e;
-                }
-                d += arm_step;
             }
-        }
+            (y_sum, e_sum, pm2_sum)
+        };
+
+        // Leftward arm into anchor columns `[anch_lo ..= anch_hi]` from `ri = cj - d` (`d in d_lo..=d_hi`),
+        // scanned row-outer with fused lockstep CSR pointer (`1` binary search per row -> `9×` fewer lookups).
+        let scan_left_arm = |anch_lo: usize, anch_hi: usize| -> (f64, f64, f64) {
+            let mut y_sum = 0.0f64;
+            let mut e_sum = 0.0f64;
+            let mut pm2_sum = 0.0f64;
+            let r_lo = anch_lo.saturating_sub(d_hi);
+            let r_hi = anch_hi.saturating_sub(d_lo);
+            for ri in r_lo..=r_hi {
+                let vi = model.v[ri];
+                if !mask.valid[ri] || vi <= 0.0 {
+                    continue;
+                }
+                let col_lo = anch_lo.max(ri + d_lo);
+                let col_hi = anch_hi.min(ri + d_hi);
+                if col_lo > col_hi {
+                    continue;
+                }
+                let (cols, cnts) = mat.row_slice(ri);
+                let mut p = cols.partition_point(|&c| (c as usize) < col_lo);
+                for rj in col_lo..=col_hi {
+                    while p < cols.len() && (cols[p] as usize) < rj {
+                        p += 1;
+                    }
+                    let y = if p < cols.len() && (cols[p] as usize) == rj {
+                        let v = cnts[p] as f64;
+                        p += 1;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let vj = model.v[rj];
+                    if mask.valid[rj] && vj > 0.0 {
+                        let e = vi * vj * model.poly_rate(ri, rj).max(1e-12);
+                        if y > 0.0 {
+                            y_sum += y.min(4.0 * e + 2.0);
+                        }
+                        e_sum += e;
+                        pm2_sum += model.phi_at(rj - ri) * e * e;
+                    }
+                }
+            }
+            (y_sum, e_sum, pm2_sum)
+        };
+
+        let a_lo = a.saturating_sub(w_arm);
+        let a_hi = (a + w_arm).min(n_bins - 1);
+        let b_lo = b.saturating_sub(w_arm);
+        let b_hi = (b + w_arm).min(n_bins - 1);
+
+        let (in_a_y, in_a_e, in_a_pm2) = scan_right_arm(a_lo, a_hi);
+        let (out_a_y, out_a_e, out_a_pm2) = scan_left_arm(a_lo, a_hi);
+        let (in_b_y, in_b_e, in_b_pm2) = scan_left_arm(b_lo, b_hi);
+        let (out_b_y, out_b_e, out_b_pm2) = scan_right_arm(b_lo, b_hi);
+
         if in_a_e >= 2.0 && out_a_e >= 2.0 && in_b_e >= 2.0 && out_b_e >= 2.0 {
             let la = (((in_a_y + 1.0) / (in_a_e + 1.0)) / ((out_a_y + 1.0) / (out_a_e + 1.0))).ln();
             let lb = (((in_b_y + 1.0) / (in_b_e + 1.0)) / ((out_b_y + 1.0) / (out_b_e + 1.0))).ln();
             let sum_l = la + lb;
-            let se = (1.0 / (in_a_y + 1.0)
-                + 1.0 / (out_a_y + 1.0)
-                + 1.0 / (in_b_y + 1.0)
-                + 1.0 / (out_b_y + 1.0))
-                .sqrt();
+            let var_sum = (1.0 / (in_a_y + 1.0) + in_a_pm2 / ((in_a_e + 1.0) * (in_a_e + 1.0)))
+                + (1.0 / (out_a_y + 1.0) + out_a_pm2 / ((out_a_e + 1.0) * (out_a_e + 1.0)))
+                + (1.0 / (in_b_y + 1.0) + in_b_pm2 / ((in_b_e + 1.0) * (in_b_e + 1.0)))
+                + (1.0 / (out_b_y + 1.0) + out_b_pm2 / ((out_b_e + 1.0) * (out_b_e + 1.0)));
+            let se = var_sum.sqrt();
             e_inward = (sum_l - 1.5 * se).clamp(0.0, 2.5);
         }
     }
@@ -2072,85 +2316,6 @@ fn compute_extrusion_fraction(
     } else {
         (1.0 - (-score).exp()).clamp(0.0, 1.0)
     }
-}
-
-/// Calibrate global extrusion-corner attribution scalars `(kappa_bb, kappa_sb)` via exact
-/// active-set 2×2 NNLS on significant loops sitting at convergent barriers / stripes.
-fn calibrate_extrusion_attribution(
-    calls: &[RawLoopCall],
-    q_vals: &[f64],
-    model: &mut Model1D,
-    fdr: f64,
-) {
-    let mut a11 = 1e-6;
-    let mut a12 = 0.0;
-    let mut a22 = 1e-6;
-    let mut b1 = 0.0;
-    let mut b2 = 0.0;
-    let mut n_ext = 0usize;
-
-    for (call, &q) in calls.iter().zip(q_vals.iter()) {
-        if q > fdr {
-            continue;
-        }
-        let a = call.bin1 as usize;
-        let b = call.bin2 as usize;
-        let (x1, x2) = model.extrusion_corner_features(a, b);
-        if x1 > 1e-6 || x2 > 1e-6 {
-            n_ext += 1;
-            let y = call.rel_occupancy;
-            a11 += x1 * x1;
-            a12 += x1 * x2;
-            a22 += x2 * x2;
-            b1 += x1 * y;
-            b2 += x2 * y;
-        }
-    }
-
-    if n_ext < 3 {
-        model.kappa_bb = 0.0;
-        model.kappa_sb = 0.0;
-        return;
-    }
-
-    // Exact active-set 2×2 NNLS: evaluate all feasible non-negative candidates and pick global minimum
-    // of `0.5 * (a11*k1^2 + 2*a12*k1*k2 + a22*k2^2) - (b1*k1 + b2*k2)`.
-    let obj = |k1: f64, k2: f64| -> f64 {
-        0.5 * (a11 * k1 * k1 + 2.0 * a12 * k1 * k2 + a22 * k2 * k2) - (b1 * k1 + b2 * k2)
-    };
-    let mut best = (0.0f64, 0.0f64);
-    let mut best_val = 0.0f64;
-
-    let det = a11 * a22 - a12 * a12;
-    if det > 1e-12 {
-        let k1 = (a22 * b1 - a12 * b2) / det;
-        let k2 = (a11 * b2 - a12 * b1) / det;
-        if k1 >= 0.0 && k2 >= 0.0 {
-            let v = obj(k1, k2);
-            if v < best_val {
-                best_val = v;
-                best = (k1, k2);
-            }
-        }
-    }
-    if b1 > 0.0 {
-        let k1 = b1 / a11;
-        let v = obj(k1, 0.0);
-        if v < best_val {
-            best_val = v;
-            best = (k1, 0.0);
-        }
-    }
-    if b2 > 0.0 {
-        let k2 = b2 / a22;
-        let v = obj(0.0, k2);
-        if v < best_val {
-            best = (0.0, k2);
-        }
-    }
-
-    model.kappa_bb = best.0;
-    model.kappa_sb = best.1;
 }
 
 #[cfg(test)]
@@ -2241,8 +2406,8 @@ mod tests {
             mask,
             coarse_cis: None,
         };
-        let mut m = fit_model_1d(&bundle, &Model1DConfig::default());
-        let out = deconvolve_chrom(&bundle.matrix, &bundle.mask, &mut m, &DeconvolveConfig::default());
+        let m = fit_model_1d(&bundle, &Model1DConfig::default());
+        let out = deconvolve_chrom(&bundle.matrix, &bundle.mask, &m, &DeconvolveConfig::default());
 
         let has_loop1 = out
             .loops
@@ -2261,5 +2426,252 @@ mod tests {
         assert!(has_loop2, "missed clustered E-P loop (34, 60); loops={:?}", out.loops);
         assert!(!has_spike, "1-bin technical spike (80, 105) should have been rejected!");
         assert!(out.n_spikes_rejected >= 1, "expected >= 1 spike rejected");
+    }
+
+    #[test]
+    fn extrusion_fraction_is_invariant_to_ab_compartment_corners_but_detects_tad_corners() {
+        // 300 bins at 1 kb: A compartment [100..200) with c = +1, B outside with c = -1, kappa1 = 0.55.
+        let n = 300usize;
+        let max_d = 180usize;
+        let res = 1_000u64;
+        let kappa1 = 0.55f64;
+        let c: Vec<f64> = (0..n).map(|i| if (100..200).contains(&i) { 1.0 } else { -1.0 }).collect();
+
+        let make_model = |mat: BandMatrix| {
+            let mask = BinMask::from_valid(vec![true; n], res);
+            let bundle = ChromBundle {
+                matrix: mat,
+                mask,
+                coarse_cis: None,
+            };
+            let mut m = fit_model_1d(&bundle, &Model1DConfig::default());
+            m.c = c.clone();
+            m.kappa1 = kappa1;
+            m.tau_left.fill(0.0);
+            m.tau_right.fill(0.0);
+            m.gamma_right.fill(0.0);
+            m.gamma_left.fill(0.0);
+            m.refresh_caches();
+            for d in 1..=max_d {
+                m.p0[d] = 200.0 * (d as f64).powf(-1.1);
+                m.dp1[d] = 0.0;
+                m.phi[d] = 0.05;
+            }
+            m.v.fill(1.0);
+            (bundle, m)
+        };
+
+        // 1. Pure A/B compartment block (NO TAD barriers, NO stripes) -> compartment-corrected pi_ext ~ 0.
+        let mut comp_trips = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let mu = 200.0 * d.powf(-1.1) * (kappa1 * c[i] * c[j]).exp();
+                if mu > 0.0 {
+                    comp_trips.push((i as u32, j as u32, mu as f32));
+                }
+            }
+        }
+        let mat_comp = BandMatrix::from_triplets("chrComp".into(), (n as u64) * res, res, n, max_d, &comp_trips);
+        let (b_comp, m_comp) = make_model(mat_comp);
+        let pi_comp = compute_extrusion_fraction(
+            &b_comp.matrix,
+            &b_comp.mask,
+            &m_comp,
+            100,
+            199,
+            max_d,
+            &PolymerPsfConfig::default(),
+        );
+        assert!(
+            pi_comp < 0.05,
+            "pure A/B compartment corner should have pi_ext ~ 0 after poly_rate correction, got {pi_comp:.3}"
+        );
+
+        // 2. True TAD insulation step (3x drop across boundaries 100 and 199, flat compartment c = 0) -> high pi_ext.
+        let mut tad_trips = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let in_i = (100..=199).contains(&i);
+                let in_j = (100..=199).contains(&j);
+                let ins = if in_i == in_j { 1.0 } else { 0.30 };
+                let mu = 200.0 * d.powf(-1.1) * ins;
+                if mu > 0.0 {
+                    tad_trips.push((i as u32, j as u32, mu as f32));
+                }
+            }
+        }
+        let mat_tad = BandMatrix::from_triplets("chrTad".into(), (n as u64) * res, res, n, max_d, &tad_trips);
+        let (b_tad, mut m_tad) = make_model(mat_tad);
+        m_tad.c.fill(0.0);
+        m_tad.kappa1 = 0.0;
+        let pi_tad = compute_extrusion_fraction(
+            &b_tad.matrix,
+            &b_tad.mask,
+            &m_tad,
+            100,
+            199,
+            max_d,
+            &PolymerPsfConfig::default(),
+        );
+        assert!(
+            pi_tad > 0.45,
+            "true insulated TAD corner should produce strong pi_ext > 0.45, got {pi_tad:.3}"
+        );
+    }
+
+    #[test]
+    fn detect_sv_blocks_flags_macroscopic_rearrangement_and_ignores_isolated_loop() {
+        // 1200 bins at 5 kb (= 6 Mb -> 120 coarse 50-kb blocks) so the SV occupies only ~2% of the diagonal.
+        let n = 1_200usize;
+        let res = 5_000u64;
+        let max_d = 350usize;
+        let mut trips = Vec::new();
+        for i in 0..n {
+            for j in (i + 2)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let mut mu = 250.0 * (d / 2.0).powf(-1.0);
+                // Macroscopic detached SV inversion block: 4x2 contiguous 50 kb blocks (`200 kb × 100 kb`)
+                // at `[50..90) × [280..300)` (`1.15 Mb` separation) with 25x excess (`fold ~ 11.5 >> 6.0`)!
+                if (50..90).contains(&i) && (280..300).contains(&j) {
+                    mu *= 25.0;
+                }
+                // Isolated strong CTCF loop at `(150, 210)` (`300 kb`, `3×3` patch only) -> must NOT be quarantined!
+                if i.abs_diff(150) <= 1 && j.abs_diff(210) <= 1 {
+                    mu += 80.0;
+                }
+                if mu > 0.0 {
+                    trips.push((i as u32, j as u32, mu as f32));
+                }
+            }
+        }
+        let mat = BandMatrix::from_triplets("chrSV".into(), (n as u64) * res, res, n, max_d, &trips);
+        let mask = BinMask::from_valid(vec![true; n], res);
+        let bundle = ChromBundle {
+            matrix: mat,
+            mask,
+            coarse_cis: None,
+        };
+        let m = fit_model_1d(&bundle, &Model1DConfig::default());
+        let (sv_mask, sv_cands) = detect_sv_blocks(&bundle.matrix, &bundle.mask, &m, max_d);
+        assert!(
+            !sv_cands.is_empty(),
+            "expected macroscopic 200 kb × 100 kb SV block to be quarantined"
+        );
+        assert!(
+            sv_mask.is_flagged(65, 285),
+            "interior of SV rearrangement block (65, 285) must be flagged"
+        );
+        assert!(
+            !sv_mask.is_flagged(150, 210),
+            "isolated focal CTCF loop (150, 210) must NOT be quarantined as SV"
+        );
+    }
+
+    #[test]
+    fn abs_loop_prob_is_invariant_across_distance_and_resolution() {
+        // Construct an identical continuous physical contact map at 1 kb, 2 kb, and 5 kb with two
+        // focal Gaussian loops of IDENTICAL total excess counts (`E_tot = 400`) at 40 kb and 160 kb!
+        let len_bp = 400_000u64;
+        let alpha = 1.15f64;
+        let rho_bg = |s_bp: f64| -> f64 { 2.0e-5 * (s_bp / 5_000.0).powf(-alpha) };
+        let sigma_bp = 2_200.0f64;
+
+        let run_res = |res: u64| -> (f64, f64) {
+            let n = (len_bp / res) as usize;
+            let max_d = (250_000 / res) as usize;
+            let res_f = res as f64;
+            // Align centers to bin midpoints across 1 kb and 5 kb so 5 kb doesn't straddle a 4-way corner.
+            let loop_centers = [(82_500.0f64, 122_500.0f64), (182_500.0f64, 342_500.0f64)];
+            // Precompute discrete Gaussian normalization per loop inside Euclidean `R_able = 5 kb` so total
+            // injected excess is identically `400.0` counts inside `B(a, b; 5 kb)` at every resolution!
+            let mut norms = [0.0f64; 2];
+            for (li, &(ca, cb)) in loop_centers.iter().enumerate() {
+                let mut s = 0.0;
+                for i in 0..n {
+                    let xi = (i as f64 + 0.5) * res_f;
+                    let di = xi - ca;
+                    if di.abs() > 5_000.0 {
+                        continue;
+                    }
+                    for j in (i + 2)..=(i + max_d).min(n - 1) {
+                        let xj = (j as f64 + 0.5) * res_f;
+                        let dj = xj - cb;
+                        if di * di + dj * dj > 25_000_000.0 {
+                            continue;
+                        }
+                        s += (-(di * di + dj * dj) / (2.0 * sigma_bp * sigma_bp)).exp();
+                    }
+                }
+                norms[li] = s.max(1e-12);
+            }
+
+            let mut trips = Vec::new();
+            for i in 0..n {
+                let xi = (i as f64 + 0.5) * res_f;
+                for j in (i + 1)..=(i + max_d).min(n - 1) {
+                    let xj = (j as f64 + 0.5) * res_f;
+                    let s_bp = ((j - i) as f64) * res_f;
+                    let mut mu = rho_bg(s_bp) * res_f * res_f;
+                    for (li, &(ca, cb)) in loop_centers.iter().enumerate() {
+                        let di = xi - ca;
+                        let dj = xj - cb;
+                        if di * di + dj * dj <= 25_000_000.0 {
+                            let g = (-(di * di + dj * dj) / (2.0 * sigma_bp * sigma_bp)).exp();
+                            mu += 400.0 * g / norms[li];
+                        }
+                    }
+                    if mu > 0.0 {
+                        trips.push((i as u32, j as u32, mu as f32));
+                    }
+                }
+            }
+            let mat = BandMatrix::from_triplets("chrInv".into(), len_bp, res, n, max_d, &trips);
+            let mask = BinMask::from_valid(vec![true; n], res);
+            let bundle = ChromBundle {
+                matrix: mat,
+                mask,
+                coarse_cis: None,
+            };
+            let m = fit_model_1d(&bundle, &Model1DConfig::default());
+            let dcfg = DeconvolveConfig {
+                quarantine_sv: false,
+                ..DeconvolveConfig::default()
+            };
+            let out = deconvolve_chrom(&bundle.matrix, &bundle.mask, &m, &dcfg);
+            let find_p = |ca: f64, cb: f64| -> f64 {
+                out.loops
+                    .iter()
+                    .find(|l| {
+                        let pa = (l.start1 + l.end1) as f64 * 0.5;
+                        let pb = (l.start2 + l.end2) as f64 * 0.5;
+                        (pa - ca).abs() <= res_f.max(2_500.0) && (pb - cb).abs() <= res_f.max(2_500.0)
+                    })
+                    .map(|l| l.abs_loop_prob)
+                    .unwrap_or(0.0)
+            };
+            (find_p(82_500.0, 122_500.0), find_p(182_500.0, 342_500.0))
+        };
+
+        let (p40_1k, p160_1k) = run_res(1_000);
+        let (p40_2k, p160_2k) = run_res(2_000);
+        let (p40_5k, p160_5k) = run_res(5_000);
+        assert!(p40_1k > 0.01 && p160_1k > 0.01, "1kb loops missed: {p40_1k}, {p160_1k}");
+        assert!(p40_2k > 0.01 && p160_2k > 0.01, "2kb loops missed: {p40_2k}, {p160_2k}");
+        assert!(p40_5k > 0.01 && p160_5k > 0.01, "5kb loops missed: {p40_5k}, {p160_5k}");
+        // Distance invariance at 1 kb (`40 kb` vs `160 kb`) within 1.35x!
+        let dist_ratio = (p40_1k / p160_1k).max(p160_1k / p40_1k);
+        assert!(
+            dist_ratio < 1.35,
+            "abs_loop_prob distance drift too large: p40={p40_1k:.4} vs p160={p160_1k:.4} ({dist_ratio:.2}x)"
+        );
+        // Resolution invariance (`1 kb` vs `2 kb` vs `5 kb`) within 1.35x!
+        let r_1_2 = (p160_1k / p160_2k).max(p160_2k / p160_1k);
+        let r_1_5 = (p160_1k / p160_5k).max(p160_5k / p160_1k);
+        assert!(
+            r_1_2 < 1.35 && r_1_5 < 1.35,
+            "abs_loop_prob resolution drift too large: 1kb={p160_1k:.4}, 2kb={p160_2k:.4}, 5kb={p160_5k:.4}"
+        );
     }
 }

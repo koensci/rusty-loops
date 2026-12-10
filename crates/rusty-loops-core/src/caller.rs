@@ -33,8 +33,8 @@ pub fn call_chrom_biophysical(
     bundle: &ChromBundle,
     cfg: &BiophysicalConfig,
 ) -> ChromBiophysicalResult {
-    let mut model = fit_model_1d(bundle, &cfg.model1d);
-    let output = deconvolve_chrom(&bundle.matrix, &bundle.mask, &mut model, &cfg.deconvolve);
+    let model = fit_model_1d(bundle, &cfg.model1d);
+    let output = deconvolve_chrom(&bundle.matrix, &bundle.mask, &model, &cfg.deconvolve);
 
     let n_barriers = model
         .tau_left
@@ -68,7 +68,7 @@ pub fn call_chrom_biophysical(
         loops = output.loops.len(),
         spikes_rejected = output.n_spikes_rejected,
         sv_blocks = output.sv_candidates.len(),
-        unanchored_loop_kb = format_args!("{:.0}", scaling.unanchored_loop_size_bp / 1_000.0),
+        global_loop_kb = format_args!("{:.0}", scaling.global_loop_scale_bp / 1_000.0),
         shoulder_prom = format_args!("{:.3}", scaling.shoulder_prominence),
         "Completed biophysical chromosome deconvolution"
     );
@@ -146,81 +146,108 @@ pub fn write_loops_bedpe<W: Write>(mut w: W, loops: &[BiophysicalLoop]) -> io::R
     w.flush()
 }
 
-/// Write directional 1D barriers `(tau_left, tau_right)` in BED format.
-pub fn write_barriers_bed<W: Write>(mut w: W, results: &[ChromBiophysicalResult]) -> io::Result<()> {
+/// Write header line for directional 1D barriers BED output.
+pub fn write_barriers_bed_header<W: Write>(w: &mut W) -> io::Result<()> {
     writeln!(
         w,
         "chrom\tstart\tend\tname\ttau_total\tpolarity\ttau_left\ttau_right"
-    )?;
+    )
+}
+
+/// Stream one chromosome's directional 1D barriers `(tau_left, tau_right)` in BED format,
+/// incrementing `next_id` deterministically so whole-genome callers never retain `Model1D` in RAM.
+pub fn write_chrom_barriers_bed<W: Write>(
+    w: &mut W,
+    chrom: &str,
+    chrom_len_bp: u64,
+    m: &Model1D,
+    next_id: &mut usize,
+) -> io::Result<()> {
+    let bp = m.resolution;
+    for k in 0..m.tau_left.len() {
+        let tl = m.tau_left[k];
+        let tr = m.tau_right[k];
+        let tot = tl + tr;
+        if tot <= 1e-4 {
+            continue;
+        }
+        *next_id += 1;
+        let pos = ((k + 1) as u64) * bp;
+        let pol = if tl > tr * 1.15 {
+            "+"
+        } else if tr > tl * 1.15 {
+            "-"
+        } else {
+            "."
+        };
+        let start = pos.saturating_sub(bp / 2).min(chrom_len_bp);
+        let end = (pos + bp / 2).min(chrom_len_bp);
+        writeln!(
+            w,
+            "{}\t{}\t{}\tbarrier_{}\t{:.4}\t{}\t{:.4}\t{:.4}",
+            chrom, start, end, *next_id, tot, pol, tl, tr
+        )?;
+    }
+    Ok(())
+}
+
+/// Write directional 1D barriers `(tau_left, tau_right)` in BED format.
+pub fn write_barriers_bed<W: Write>(mut w: W, results: &[ChromBiophysicalResult]) -> io::Result<()> {
+    write_barriers_bed_header(&mut w)?;
     let mut id = 0usize;
     for res in results {
-        let m = &res.model;
-        let bp = m.resolution;
-        for k in 0..m.tau_left.len() {
-            let tl = m.tau_left[k];
-            let tr = m.tau_right[k];
-            let tot = tl + tr;
-            if tot <= 1e-4 {
-                continue;
-            }
-            id += 1;
-            let pos = ((k + 1) as u64) * bp;
-            let pol = if tl > tr * 1.15 {
-                "+"
-            } else if tr > tl * 1.15 {
-                "-"
-            } else {
-                "."
-            };
-            let start = pos.saturating_sub(bp / 2).min(res.chrom_len_bp);
-            let end = (pos + bp / 2).min(res.chrom_len_bp);
-            writeln!(
-                w,
-                "{}\t{}\t{}\tbarrier_{}\t{:.4}\t{}\t{:.4}\t{:.4}",
-                res.chrom,
-                start,
-                end,
-                id,
-                tot,
-                pol,
-                tl,
-                tr
-            )?;
-        }
+        write_chrom_barriers_bed(&mut w, &res.chrom, res.chrom_len_bp, &res.model, &mut id)?;
     }
     w.flush()
 }
 
+/// Write header line for directional 1D extrusion stripes BED output.
+pub fn write_stripes_bed_header<W: Write>(w: &mut W) -> io::Result<()> {
+    writeln!(w, "chrom\tstart\tend\tname\tgamma\tdirection\tlambda_bp")
+}
+
+/// Stream one chromosome's directional 1D extrusion stripes `(gamma_right, gamma_left)` in
+/// coordinate-sorted BED format, incrementing `next_id` deterministically.
+pub fn write_chrom_stripes_bed<W: Write>(
+    w: &mut W,
+    chrom: &str,
+    chrom_len_bp: u64,
+    m: &Model1D,
+    next_id: &mut usize,
+) -> io::Result<()> {
+    let bp = m.resolution;
+    let lam_bp = m.lambda_bins * (bp as f64);
+    let mut entries: Vec<(u64, u64, f64, char)> = Vec::with_capacity(
+        m.active_right_stripes.len() + m.active_left_stripes.len(),
+    );
+    for &i in &m.active_right_stripes {
+        let s = ((i as u64) * bp).min(chrom_len_bp);
+        let e = (s + bp).min(chrom_len_bp);
+        entries.push((s, e, m.gamma_right[i], '+'));
+    }
+    for &j in &m.active_left_stripes {
+        let s = ((j as u64) * bp).min(chrom_len_bp);
+        let e = (s + bp).min(chrom_len_bp);
+        entries.push((s, e, m.gamma_left[j], '-'));
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
+    for (s, e, g, dir) in entries {
+        *next_id += 1;
+        writeln!(
+            w,
+            "{}\t{}\t{}\tstripe_{}\t{:.4}\t{}\t{:.0}",
+            chrom, s, e, *next_id, g, dir, lam_bp
+        )?;
+    }
+    Ok(())
+}
+
 /// Write directional 1D extrusion stripes `(gamma_right, gamma_left)` in coordinate-sorted BED format.
 pub fn write_stripes_bed<W: Write>(mut w: W, results: &[ChromBiophysicalResult]) -> io::Result<()> {
-    writeln!(w, "chrom\tstart\tend\tname\tgamma\tdirection\tlambda_bp")?;
+    write_stripes_bed_header(&mut w)?;
     let mut id = 0usize;
     for res in results {
-        let m = &res.model;
-        let bp = m.resolution;
-        let lam_bp = m.lambda_bins * (bp as f64);
-        let mut entries: Vec<(u64, u64, f64, char)> = Vec::with_capacity(
-            m.active_right_stripes.len() + m.active_left_stripes.len(),
-        );
-        for &i in &m.active_right_stripes {
-            let s = ((i as u64) * bp).min(res.chrom_len_bp);
-            let e = (s + bp).min(res.chrom_len_bp);
-            entries.push((s, e, m.gamma_right[i], '+'));
-        }
-        for &j in &m.active_left_stripes {
-            let s = ((j as u64) * bp).min(res.chrom_len_bp);
-            let e = (s + bp).min(res.chrom_len_bp);
-            entries.push((s, e, m.gamma_left[j], '-'));
-        }
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
-        for (s, e, g, dir) in entries {
-            id += 1;
-            writeln!(
-                w,
-                "{}\t{}\t{}\tstripe_{}\t{:.4}\t{}\t{:.0}",
-                res.chrom, s, e, id, g, dir, lam_bp
-            )?;
-        }
+        write_chrom_stripes_bed(&mut w, &res.chrom, res.chrom_len_bp, &res.model, &mut id)?;
     }
     w.flush()
 }
@@ -249,4 +276,136 @@ pub fn write_sv_bedpe<W: Write>(mut w: W, svs: &[SvCandidate]) -> io::Result<()>
         )?;
     }
     w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matrix::{BandMatrix, BinMask};
+    use crate::psf::{PolymerPsfConfig, psf_taper_radius_bins, rouse_bridge_raw};
+
+    fn make_synthetic_bundle() -> ChromBundle {
+        let n = 120usize;
+        let max_d = 60usize;
+        let psf_cfg = PolymerPsfConfig::default();
+        let r1 = psf_taper_radius_bins(30_000.0, 1_000, &psf_cfg);
+        let peak1 = rouse_bridge_raw(30, 60, 30, 60, 1_000, 1.2, &psf_cfg);
+        let mut trips = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let mut mu = 35.0 * d.powf(-1.15);
+                let l1 = i.abs_diff(30) + j.abs_diff(60);
+                if l1 <= r1 {
+                    let taper =
+                        0.5 * (1.0 + (std::f64::consts::PI * (l1 as f64) / ((r1 + 1) as f64)).cos());
+                    let psi = rouse_bridge_raw(30, 60, i, j, 1_000, 1.2, &psf_cfg) / peak1 * taper;
+                    mu += 30.0 * psi;
+                }
+                let y = mu.round();
+                if y > 0.0 {
+                    trips.push((i as u32, j as u32, y as f32));
+                }
+            }
+        }
+        let mat = BandMatrix::from_triplets("chrDet".into(), (n as u64) * 1_000, 1_000, n, max_d, &trips);
+        let mask = BinMask::from_valid(vec![true; n], 1_000);
+        ChromBundle {
+            matrix: mat,
+            mask,
+            coarse_cis: None,
+        }
+    }
+
+    #[test]
+    fn apply_global_bh_fdr_filters_and_updates_q_values() {
+        let make_l = |p: f64, b1: u32, b2: u32| BiophysicalLoop {
+            chrom: "chr1".into(),
+            start1: (b1 as u64) * 1_000,
+            end1: (b1 as u64 + 1) * 1_000,
+            start2: (b2 as u64) * 1_000,
+            end2: (b2 as u64 + 1) * 1_000,
+            bin1: b1,
+            bin2: b2,
+            summit_obs: 30.0,
+            summit_mu0: 5.0,
+            support_obs: 90.0,
+            support_mu_null: 20.0,
+            rel_occupancy: 1.0,
+            extrusion_pred: 0.5,
+            extrusion_fraction: 0.5,
+            affinity_occupancy: 0.5,
+            lrt: 40.0,
+            p_value: p,
+            q_value: 0.01,
+            halo_deviance_frac: 0.5,
+            component_tethers: 1,
+            abs_loop_prob: 0.1,
+            direct_fraction: 1.0,
+            direct_spring_k: 0.2,
+            hub_size: 2,
+        };
+        let mut loops = vec![make_l(1e-6, 10, 50), make_l(1e-4, 20, 60), make_l(1e-2, 30, 70)];
+        apply_global_bh_fdr(&mut loops, 1_000, 0.05);
+        assert_eq!(loops.len(), 2, "expected 2 loops surviving global BH at M_eff=1000");
+        assert!((loops[0].q_value - 1e-3).abs() < 1e-12);
+        assert!((loops[1].q_value - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn streaming_writers_match_batch_writers_byte_for_byte() {
+        let bundle = make_synthetic_bundle();
+        let res = call_chrom_biophysical(&bundle, &BiophysicalConfig::default());
+
+        let mut batch_bar = Vec::new();
+        write_barriers_bed(&mut batch_bar, std::slice::from_ref(&res)).unwrap();
+        let mut stream_bar = Vec::new();
+        write_barriers_bed_header(&mut stream_bar).unwrap();
+        let mut bid = 0usize;
+        write_chrom_barriers_bed(&mut stream_bar, &res.chrom, res.chrom_len_bp, &res.model, &mut bid)
+            .unwrap();
+        assert_eq!(batch_bar, stream_bar);
+
+        let mut batch_str = Vec::new();
+        write_stripes_bed(&mut batch_str, std::slice::from_ref(&res)).unwrap();
+        let mut stream_str = Vec::new();
+        write_stripes_bed_header(&mut stream_str).unwrap();
+        let mut sid = 0usize;
+        write_chrom_stripes_bed(&mut stream_str, &res.chrom, res.chrom_len_bp, &res.model, &mut sid)
+            .unwrap();
+        assert_eq!(batch_str, stream_str);
+
+        let mut bedpe = Vec::new();
+        write_loops_bedpe(&mut bedpe, &res.output.loops).unwrap();
+        let bedpe_str = String::from_utf8(bedpe).unwrap();
+        assert!(bedpe_str.starts_with("chrom1\tstart1\tend1\t"));
+        assert!(bedpe_str.contains("abs_loop_prob\tdirect_fraction\tdirect_spring_k\thub_size"));
+    }
+
+    #[test]
+    fn call_chrom_biophysical_is_bit_deterministic_across_thread_counts() {
+        let bundle = make_synthetic_bundle();
+        let cfg = BiophysicalConfig::default();
+
+        let run_in_pool = |n_threads: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .build()
+                .unwrap();
+            let res = pool.install(|| call_chrom_biophysical(&bundle, &cfg));
+            let mut b_loops = Vec::new();
+            let mut b_bars = Vec::new();
+            let mut b_strs = Vec::new();
+            write_loops_bedpe(&mut b_loops, &res.output.loops).unwrap();
+            write_barriers_bed(&mut b_bars, std::slice::from_ref(&res)).unwrap();
+            write_stripes_bed(&mut b_strs, std::slice::from_ref(&res)).unwrap();
+            (b_loops, b_bars, b_strs)
+        };
+
+        let out_t1 = run_in_pool(1);
+        let out_t4 = run_in_pool(4);
+        assert_eq!(out_t1.0, out_t4.0, "BEDPE output differed between -t 1 and -t 4");
+        assert_eq!(out_t1.1, out_t4.1, "Barriers BED differed between -t 1 and -t 4");
+        assert_eq!(out_t1.2, out_t4.2, "Stripes BED differed between -t 1 and -t 4");
+    }
 }

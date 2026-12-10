@@ -14,14 +14,49 @@ use crate::model1d::Model1D;
 /// deterministic 2-hop / strongest-neighbor ego-subgraphs of size `<= MAX_HUB_K`).
 const MAX_HUB_K: usize = 48;
 
+/// Maximum pre-FDR component size for which all pairwise uncalled node patches are pre-cached
+/// in `ChromHubCache` (larger components pre-cache all pairs inside 2-hop ego-subgraphs).
+const MAX_DENSE_CACHE_K: usize = 256;
+
 /// Dimensionless Gaussian capture-radius floor $\sigma_c^2$ anchored at $s_{\text{ref}} = 5\text{ kb}$.
 const SIGMA_C2: f64 = 0.25;
 
-/// Empirical-Bayes shrinkage pseudocount for patch contact enhancement ratios $R_{uv}^{\text{obs}}$.
-const RATIO_PSEUDOCOUNT: f64 = 2.0;
-
 /// Stage-1 active-set relaxed-Lasso relative distance tolerance $\tau_{uv} = 0.05 D_{uv}^{\text{obs}}$.
 const LASSO_REL_TAU: f64 = 0.05;
+
+/// Pre-measured un-barriered polymer patch statistics `(r_obs, z_score, raw_obs)`.
+type PatchStats = (f64, f64, f64);
+/// Canonical undirected node edge `(u, v)` (`u < v`).
+type NodeEdge = (usize, usize);
+
+/// Lightweight per-chromosome cache of pre-measured un-barriered polymer patch statistics
+/// allowing exact post-global-BH-FDR hub re-annotation after `BandMatrix` is dropped (`< 1 MB`/chrom).
+#[derive(Debug, Clone)]
+pub struct ChromHubCache {
+    pub chrom: String,
+    pub alpha_psf: f64,
+    /// Fixed pre-FDR node mapping: fine anchor bin -> node ID (`0..node_pos_bp.len()`).
+    pub bin_to_node: HashMap<usize, usize>,
+    /// Physical bp center of each node (anchored at its strongest-LRT anchor bin).
+    pub node_pos_bp: Vec<f64>,
+    /// Pre-measured `(r_obs, z, obs)` at exact called loop summits `(bin1, bin2)` (`bin1 < bin2`).
+    pub summit_stats: HashMap<(u32, u32), PatchStats>,
+    /// Pre-measured `(r_obs, z, obs)` for node pairs `(u, v)` (`u < v`) evaluated at `(node_bin[u], node_bin[v])`.
+    pub pair_stats: HashMap<NodeEdge, PatchStats>,
+}
+
+impl ChromHubCache {
+    pub fn empty(chrom: String, alpha_psf: f64) -> Self {
+        Self {
+            chrom,
+            alpha_psf,
+            bin_to_node: HashMap::new(),
+            node_pos_bp: Vec::new(),
+            summit_stats: HashMap::new(),
+            pair_stats: HashMap::new(),
+        }
+    }
+}
 
 /// Pure-Rust `#![forbid(unsafe_code)]` Cholesky factorization `A = C C^T` of a symmetric positive
 /// definite `k × k` row-major matrix, returning lower-triangular `C` (or `None` if not SPD).
@@ -300,11 +335,18 @@ pub(crate) fn solve_hub_network(
     // Exact closed-form for isolated `K = 2` pair (zero iterative cost, never NaN).
     if k == 2 {
         let mut ks = vec![0.0; m];
-        let fracs = vec![1.0; m];
+        let mut fracs = vec![0.0; m];
         for (e, &(u, v)) in cand_edges.iter().enumerate() {
-            let d0_uv = d0[u * k + v];
-            let d_obs = ratio_to_target_d2(d0_uv, cand_ratios[e]);
-            ks[e] = (1.0 / d_obs - 1.0 / d0_uv).max(0.0);
+            let r_obs = cand_ratios[e];
+            if r_obs <= 1.05 {
+                ks[e] = 0.0;
+                fracs[e] = 0.0;
+            } else {
+                let d0_uv = d0[u * k + v];
+                let d_obs = ratio_to_target_d2(d0_uv, r_obs);
+                ks[e] = (1.0 / d_obs - 1.0 / d0_uv).max(0.0);
+                fracs[e] = 1.0;
+            }
         }
         return (ks, fracs);
     }
@@ -322,7 +364,7 @@ pub(crate) fn solve_hub_network(
 
     // Collect active support `A = {e : k_stage1[e] > 1e-8}`.
     let active_idx: Vec<usize> = (0..m).filter(|&e| k_stage1[e] > 1e-8).collect();
-    let (k_final, g_final) = if active_idx.is_empty() {
+    let (mut k_final, g_final) = if active_idx.is_empty() {
         (k_stage1, g_stage1)
     } else {
         let act_edges: Vec<(usize, usize)> = active_idx.iter().map(|&e| cand_edges[e]).collect();
@@ -339,11 +381,12 @@ pub(crate) fn solve_hub_network(
     // Build full precision matrix `L(k*)` only if needed for Sherman–Morrison fallback.
     let mut l_full_opt: Option<Vec<f64>> = None;
 
-    let mut direct_fracs = vec![1.0f64; m];
+    let mut direct_fracs = vec![0.0f64; m];
     for (e, &(u, v)) in cand_edges.iter().enumerate() {
         let r_obs = cand_ratios[e];
         if r_obs <= 1.05 {
-            direct_fracs[e] = 1.0;
+            k_final[e] = 0.0;
+            direct_fracs[e] = 0.0;
             continue;
         }
         let d0_uv = d0[u * k + v];
@@ -391,8 +434,8 @@ pub(crate) fn solve_hub_network(
     (k_final, direct_fracs)
 }
 
-/// Measure un-barriered, un-striped polymer enhancement ratio `R_obs` and Poisson/NB Z-score
-/// around bin pair `(bi, bj)` in `BandMatrix`.
+/// Measure un-barriered, un-striped polymer enhancement ratio `R_obs`, NB Z-score, and raw
+/// patch observed count `obs` around bin pair `(bi, bj)` in `BandMatrix`.
 fn measure_poly_patch_ratio(
     mat: &BandMatrix,
     mask: &BinMask,
@@ -401,9 +444,9 @@ fn measure_poly_patch_ratio(
     bj: usize,
     w_q: usize,
     max_d: usize,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     if bj <= bi || bj - bi > max_d || bj >= mat.n_bins {
-        return (1.0, 0.0);
+        return (1.0, 0.0, 0.0);
     }
     let w = w_q.min((bj - bi) / 3);
     let i_lo = bi.saturating_sub(w);
@@ -447,46 +490,381 @@ fn measure_poly_patch_ratio(
         }
     }
     if exp <= 1e-9 {
-        return (1.0, 0.0);
+        return (1.0, 0.0, obs);
     }
-    let ratio = ((obs + RATIO_PSEUDOCOUNT) / (exp + RATIO_PSEUDOCOUNT)).clamp(0.25, 100.0);
+    // Adaptive empirical-Bayes shrinkage: avoids crushing sparse distal loops while flooring
+    // single-read noise on sparse uncalled background pairs.
+    let c0 = (0.25 * exp).clamp(0.5, 2.0);
+    let ratio = ((obs + c0) / (exp + c0)).clamp(0.25, 100.0);
     let z = if var > 1e-12 {
         (obs - exp) / var.sqrt()
     } else {
         0.0
     };
-    (ratio, z)
+    (ratio, z, obs)
+}
+
+#[inline]
+fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+    while p[x] != x {
+        p[x] = p[p[x]];
+        x = p[x];
+    }
+    x
+}
+
+#[inline]
+fn uf_union(p: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(p, a);
+    let rb = uf_find(p, b);
+    if ra != rb {
+        if ra < rb {
+            p[rb] = ra;
+        } else {
+            p[ra] = rb;
+        }
+    }
+}
+
+/// Build a deterministic `<= MAX_HUB_K` true 2-hop ego-subgraph around edge `(u, v)`:
+/// 1. `u` and `v`,
+/// 2. common 1-hop neighbors (preserving all triangles incident to `(u, v)`),
+/// 3. remaining strongest 1-hop neighbors of `u` and `v`,
+/// 4. strongest 2-hop neighbors reached via BFS from the 1-hop frontier.
+fn build_ego_nodes(u: usize, v: usize, adj: &[Vec<(usize, f64)>]) -> Vec<usize> {
+    let mut ego_set: HashSet<usize> = HashSet::with_capacity(MAX_HUB_K);
+    ego_set.insert(u);
+    ego_set.insert(v);
+
+    // 1. Common 1-hop neighbors sorted by combined incident LRT descending, then node ID ascending.
+    let mut u_map: HashMap<usize, f64> = HashMap::with_capacity(adj[u].len());
+    for &(nb, lrt) in &adj[u] {
+        let entry = u_map.entry(nb).or_insert(0.0);
+        if lrt > *entry {
+            *entry = lrt;
+        }
+    }
+    let mut common: Vec<(usize, f64)> = Vec::new();
+    for &(nb, lrt_v) in &adj[v] {
+        if let Some(&lrt_u) = u_map.get(&nb) {
+            common.push((nb, lrt_u + lrt_v));
+        }
+    }
+    common.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (nb, _) in common {
+        if ego_set.len() >= MAX_HUB_K {
+            break;
+        }
+        ego_set.insert(nb);
+    }
+
+    // 2. Remaining strongest 1-hop neighbors of `u` and `v`.
+    let mut one_hop: Vec<(usize, f64)> = Vec::with_capacity(adj[u].len() + adj[v].len());
+    one_hop.extend_from_slice(&adj[u]);
+    one_hop.extend_from_slice(&adj[v]);
+    one_hop.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (nb, _) in one_hop {
+        if ego_set.len() >= MAX_HUB_K {
+            break;
+        }
+        ego_set.insert(nb);
+    }
+
+    // 3. True 2-hop BFS expansion from the 1-hop frontier (ordered by max incident LRT, then node ID).
+    if ego_set.len() < MAX_HUB_K {
+        let mut frontier: Vec<usize> = ego_set.iter().copied().filter(|&x| x != u && x != v).collect();
+        frontier.sort_unstable();
+        let mut two_hop_best: HashMap<usize, f64> = HashMap::new();
+        for w in frontier {
+            for &(x, lrt) in &adj[w] {
+                if !ego_set.contains(&x) {
+                    let entry = two_hop_best.entry(x).or_insert(f64::NEG_INFINITY);
+                    if lrt > *entry {
+                        *entry = lrt;
+                    }
+                }
+            }
+        }
+        let mut two_hop: Vec<(usize, f64)> = two_hop_best.into_iter().collect();
+        two_hop.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (x, _) in two_hop {
+            if ego_set.len() >= MAX_HUB_K {
+                break;
+            }
+            ego_set.insert(x);
+        }
+    }
+
+    let mut ego_nodes: Vec<usize> = ego_set.into_iter().collect();
+    ego_nodes.sort_unstable();
+    ego_nodes
+}
+
+/// Core pure-data hub solver operating on any subset of loops (pre-FDR or post-global-BH-FDR)
+/// using pre-measured patch statistics from `ChromHubCache` (zero `BandMatrix` needed).
+fn solve_indexed_loops_from_cache(
+    cache: &ChromHubCache,
+    loops: &[BiophysicalLoop],
+    indices: &[usize],
+) -> Vec<(usize, f64, f64, usize)> {
+    if indices.is_empty() || cache.node_pos_bp.is_empty() {
+        return Vec::new();
+    }
+    let n_nodes = cache.node_pos_bp.len();
+    let mut parent: Vec<usize> = (0..n_nodes).collect();
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
+    let mut active_nodes: Vec<bool> = vec![false; n_nodes];
+    let mut loop_node_pair: Vec<(usize, (usize, usize))> = Vec::with_capacity(indices.len());
+    // Track strongest-LRT surviving loop summit `(bin1, bin2)` for each unique node edge `(u, v)`.
+    let mut best_edge_summit: HashMap<(usize, usize), (f64, u32, u32)> =
+        HashMap::with_capacity(indices.len());
+    let mut self_updates: Vec<(usize, f64, f64, usize)> = Vec::new();
+
+    for &li in indices {
+        let l = &loops[li];
+        let Some(&u0) = cache.bin_to_node.get(&(l.bin1 as usize)) else {
+            self_updates.push((li, 0.0, 0.0, 1));
+            continue;
+        };
+        let Some(&v0) = cache.bin_to_node.get(&(l.bin2 as usize)) else {
+            self_updates.push((li, 0.0, 0.0, 1));
+            continue;
+        };
+        let (u, v) = if u0 <= v0 { (u0, v0) } else { (v0, u0) };
+        if u == v {
+            self_updates.push((li, 0.0, 1.0, 1));
+            continue;
+        }
+        loop_node_pair.push((li, (u, v)));
+        active_nodes[u] = true;
+        active_nodes[v] = true;
+        uf_union(&mut parent, u, v);
+        adj[u].push((v, l.lrt));
+        adj[v].push((u, l.lrt));
+
+        let b1 = l.bin1.min(l.bin2);
+        let b2 = l.bin1.max(l.bin2);
+        best_edge_summit
+            .entry((u, v))
+            .and_modify(|cur| {
+                if l.lrt > cur.0 || (l.lrt == cur.0 && (b1, b2) < (cur.1, cur.2)) {
+                    *cur = (l.lrt, b1, b2);
+                }
+            })
+            .or_insert((l.lrt, b1, b2));
+    }
+
+    for nbrs in &mut adj {
+        nbrs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    let mut comp_nodes: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (u, &is_act) in active_nodes.iter().enumerate() {
+        if is_act {
+            let r = uf_find(&mut parent, u);
+            comp_nodes.entry(r).or_default().push(u);
+        }
+    }
+    let mut comp_loops: HashMap<usize, Vec<(usize, NodeEdge)>> = HashMap::new();
+    for (li, (u, v)) in loop_node_pair {
+        let r = uf_find(&mut parent, u);
+        comp_loops.entry(r).or_default().push((li, (u, v)));
+    }
+
+    let mut hub_roots: Vec<usize> = comp_loops.keys().copied().collect();
+    hub_roots.sort_unstable();
+
+    let solve_subgraph = |sub_nodes: &[usize],
+                          called_edges: &HashMap<(usize, usize), (f64, f64, f64)>|
+     -> HashMap<(usize, usize), (f64, f64)> {
+        let k = sub_nodes.len();
+        let sub_pos: Vec<f64> = sub_nodes.iter().map(|&gn| cache.node_pos_bp[gn]).collect();
+
+        let mut cand_edges: Vec<(usize, usize)> = Vec::new();
+        let mut cand_ratios: Vec<f64> = Vec::new();
+        for a in 0..k {
+            for b in (a + 1)..k {
+                let ga = sub_nodes[a];
+                let gb = sub_nodes[b];
+                if let Some(&(r_obs, _, _)) = called_edges.get(&(ga, gb)) {
+                    cand_edges.push((a, b));
+                    cand_ratios.push(r_obs);
+                } else if let Some(&(r_obs, z, obs)) = cache.pair_stats.get(&(ga, gb))
+                    && obs >= 4.0
+                    && z >= 3.0
+                    && r_obs >= 1.5
+                {
+                    cand_edges.push((a, b));
+                    cand_ratios.push(r_obs);
+                }
+            }
+        }
+
+        let (ks, fracs) = solve_hub_network(&sub_pos, cache.alpha_psf, &cand_edges, &cand_ratios);
+        let mut res_map = HashMap::with_capacity(cand_edges.len());
+        for (idx, &(a, b)) in cand_edges.iter().enumerate() {
+            res_map.insert((sub_nodes[a], sub_nodes[b]), (ks[idx], fracs[idx]));
+        }
+        res_map
+    };
+
+    let per_hub_updates: Vec<Vec<(usize, f64, f64, usize)>> = hub_roots
+        .into_par_iter()
+        .map(|root| {
+            let nodes = &comp_nodes[&root];
+            let l_items = &comp_loops[&root];
+            let hub_k = nodes.len();
+
+            let mut called_edges: HashMap<(usize, usize), (f64, f64, f64)> =
+                HashMap::with_capacity(l_items.len());
+            for &(_, key) in l_items {
+                called_edges.entry(key).or_insert_with(|| {
+                    if let Some(&(_, b1, b2)) = best_edge_summit.get(&key)
+                        && let Some(&st) = cache.summit_stats.get(&(b1, b2))
+                    {
+                        st
+                    } else {
+                        cache.pair_stats.get(&key).copied().unwrap_or((1.0, 0.0, 0.0))
+                    }
+                });
+            }
+
+            let mut updates = Vec::with_capacity(l_items.len());
+            let use_direct = if hub_k <= MAX_HUB_K {
+                let mut all_present = true;
+                'check: for a in 0..hub_k {
+                    for b in (a + 1)..hub_k {
+                        let key = (nodes[a].min(nodes[b]), nodes[a].max(nodes[b]));
+                        if !called_edges.contains_key(&key) && !cache.pair_stats.contains_key(&key) {
+                            all_present = false;
+                            break 'check;
+                        }
+                    }
+                }
+                all_present
+            } else {
+                false
+            };
+
+            if use_direct {
+                let mut sorted_nodes = nodes.clone();
+                sorted_nodes.sort_unstable();
+                let res_map = solve_subgraph(&sorted_nodes, &called_edges);
+                for &(li, key) in l_items {
+                    let (kv, df) = res_map.get(&key).copied().unwrap_or((0.0, 0.0));
+                    updates.push((li, kv, df, hub_k));
+                }
+            } else {
+                let mut unique_edges: Vec<(usize, usize)> = called_edges.keys().copied().collect();
+                unique_edges.sort_unstable();
+                let mut edge_cache: HashMap<(usize, usize), (f64, f64)> =
+                    HashMap::with_capacity(unique_edges.len());
+                for &(u, v) in &unique_edges {
+                    let ego_nodes = build_ego_nodes(u, v, &adj);
+                    let sub_map = solve_subgraph(&ego_nodes, &called_edges);
+                    let val = sub_map.get(&(u, v)).copied().unwrap_or((0.0, 0.0));
+                    edge_cache.insert((u, v), val);
+                }
+                for &(li, key) in l_items {
+                    let (kv, df) = edge_cache.get(&key).copied().unwrap_or((0.0, 0.0));
+                    updates.push((li, kv, df, hub_k));
+                }
+            }
+            updates
+        })
+        .collect();
+
+    let mut out = self_updates;
+    for hub_u in per_hub_updates {
+        out.extend(hub_u);
+    }
+    out
+}
+
+/// Re-annotate loops on a single chromosome using its pre-computed `ChromHubCache`
+/// (e.g., after global BH-FDR filtering drops marginal edges and splits hubs).
+pub fn annotate_loops_from_cache(cache: &ChromHubCache, loops: &mut [BiophysicalLoop]) {
+    if loops.is_empty() {
+        return;
+    }
+    let indices: Vec<usize> = (0..loops.len()).collect();
+    for (li, kv, df, hk) in solve_indexed_loops_from_cache(cache, loops, &indices) {
+        loops[li].direct_spring_k = kv;
+        loops[li].direct_fraction = df;
+        loops[li].hub_size = hk;
+    }
+}
+
+/// Re-annotate a genome-wide loop list after `apply_global_bh_fdr` using per-chromosome
+/// `ChromHubCache`s so `hub_size`, `direct_fraction`, and `direct_spring_k` reflect the exact
+/// surviving globally FDR-filtered loop set.
+pub fn annotate_hub_network_from_caches(
+    caches: &HashMap<String, ChromHubCache>,
+    loops: &mut [BiophysicalLoop],
+) {
+    if loops.is_empty() || caches.is_empty() {
+        return;
+    }
+    let mut by_chrom: HashMap<String, Vec<usize>> = HashMap::new();
+    for (li, l) in loops.iter().enumerate() {
+        by_chrom.entry(l.chrom.clone()).or_default().push(li);
+    }
+    let mut chroms: Vec<String> = by_chrom.keys().cloned().collect();
+    chroms.sort_unstable();
+    for chrom in chroms {
+        if let Some(cache) = caches.get(&chrom) {
+            let indices = &by_chrom[&chrom];
+            let updates = solve_indexed_loops_from_cache(cache, loops, indices);
+            for (li, kv, df, hk) in updates {
+                loops[li].direct_spring_k = kv;
+                loops[li].direct_fraction = df;
+                loops[li].hub_size = hk;
+            }
+        }
+    }
 }
 
 /// Annotate every called `BiophysicalLoop` on a chromosome with `direct_fraction`,
-/// `direct_spring_k`, and `hub_size` via per-hub fBm Gaussian polymer network inversion.
+/// `direct_spring_k`, and `hub_size` via per-hub fBm Gaussian polymer network inversion,
+/// returning a lightweight `ChromHubCache` for exact post-global-BH-FDR re-annotation.
 pub fn annotate_hub_network(
     mat: &BandMatrix,
     mask: &BinMask,
     model: &Model1D,
     loops: &mut [BiophysicalLoop],
-) {
+) -> ChromHubCache {
     if loops.is_empty() {
-        return;
+        return ChromHubCache::empty(mat.chrom.clone(), model.alpha_psf);
     }
     let res = mat.resolution.max(1);
     let max_d = model.max_dist_bins;
     let w_node = ((2_000u64 / res) as usize).max(1);
     let w_q = if res <= 2_500 { 1usize } else { 0usize };
 
-    // 1. Collect all unique loop anchor bins and record forbidden same-loop pairs so
+    // 1. Collect unique loop anchor bins, per-bin strongest LRT, and forbidden same-loop pairs so
     //    close E-P loops (e.g. 5 kb spacing) NEVER collapse into self-loops!
     let mut raw_bins: Vec<usize> = Vec::with_capacity(loops.len() * 2);
+    let mut bin_best_lrt: HashMap<usize, f64> = HashMap::with_capacity(loops.len() * 2);
     let mut loop_bin_pairs: HashSet<(usize, usize)> = HashSet::with_capacity(loops.len());
+    let mut unique_summits: Vec<(u32, u32)> = Vec::with_capacity(loops.len());
     for l in loops.iter() {
         let a = l.bin1 as usize;
         let b = l.bin2 as usize;
         raw_bins.push(a);
         raw_bins.push(b);
+        for &bin in &[a, b] {
+            let entry = bin_best_lrt.entry(bin).or_insert(f64::NEG_INFINITY);
+            if l.lrt > *entry {
+                *entry = l.lrt;
+            }
+        }
         loop_bin_pairs.insert((a.min(b), a.max(b)));
+        unique_summits.push((l.bin1.min(l.bin2), l.bin1.max(l.bin2)));
     }
     raw_bins.sort_unstable();
     raw_bins.dedup();
+    unique_summits.sort_unstable();
+    unique_summits.dedup();
 
     // Deterministic bounded-diameter anchor clustering (diameter <= 2 * w_node, never merging
     // two anchors that are directly connected by a called loop).
@@ -498,7 +876,9 @@ pub fn annotate_hub_network(
             let prev_b = *last.last().unwrap();
             b.saturating_sub(prev_b) <= w_node
                 && b.saturating_sub(first_b) <= 2 * w_node
-                && !last.iter().any(|&m| loop_bin_pairs.contains(&(m.min(b), m.max(b))))
+                && !last
+                    .iter()
+                    .any(|&m| loop_bin_pairs.contains(&(m.min(b), m.max(b))))
         } else {
             false
         };
@@ -513,12 +893,20 @@ pub fn annotate_hub_network(
         }
     }
 
+    // Represent each node by its strongest-LRT member bin (tie-broken by smallest bin coordinate)
+    // so node positions do not shift away from loop summits or drift after post-FDR edge pruning.
     let n_nodes = node_members.len();
     let node_bin: Vec<usize> = node_members
         .iter()
         .map(|ms| {
-            let sum: usize = ms.iter().sum();
-            sum / ms.len()
+            ms.iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    let la = bin_best_lrt.get(&a).copied().unwrap_or(0.0);
+                    let lb = bin_best_lrt.get(&b).copied().unwrap_or(0.0);
+                    la.total_cmp(&lb).then_with(|| b.cmp(&a))
+                })
+                .unwrap_or(ms[0])
         })
         .collect();
     let node_pos_bp: Vec<f64> = node_bin
@@ -526,34 +914,24 @@ pub fn annotate_hub_network(
         .map(|&b| ((b as f64) + 0.5) * (res as f64))
         .collect();
 
-    // 2. Map each loop to its `(u, v)` node edge and build connected hubs via union-find.
-    let mut parent: Vec<usize> = (0..n_nodes).collect();
-    fn uf_find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
-    fn uf_union(p: &mut [usize], a: usize, b: usize) {
-        let ra = uf_find(p, a);
-        let rb = uf_find(p, b);
-        if ra != rb {
-            if ra < rb {
-                p[rb] = ra;
-            } else {
-                p[ra] = rb;
-            }
-        }
-    }
+    // 2. Pre-measure exact summit patch statistics in parallel.
+    let summit_vec: Vec<((u32, u32), PatchStats)> = unique_summits
+        .into_par_iter()
+        .map(|(b1, b2)| {
+            let st = measure_poly_patch_ratio(mat, mask, model, b1 as usize, b2 as usize, w_q, max_d);
+            ((b1, b2), st)
+        })
+        .collect();
+    let summit_stats: HashMap<(u32, u32), PatchStats> = summit_vec.into_iter().collect();
 
-    let mut loop_node_pair: Vec<(usize, usize)> = Vec::with_capacity(loops.len());
+    // 3. Identify pre-FDR connected hubs and collect all node pairs needed for pre-caching.
+    let mut parent: Vec<usize> = (0..n_nodes).collect();
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_nodes];
+    let mut comp_edges: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     for l in loops.iter() {
         let u0 = bin_to_node[&(l.bin1 as usize)];
         let v0 = bin_to_node[&(l.bin2 as usize)];
         let (u, v) = if u0 <= v0 { (u0, v0) } else { (v0, u0) };
-        loop_node_pair.push((u, v));
         if u != v {
             uf_union(&mut parent, u, v);
             adj[u].push((v, l.lrt));
@@ -563,144 +941,73 @@ pub fn annotate_hub_network(
     for nbrs in &mut adj {
         nbrs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     }
-
-    // Group loops by connected hub root (sorted deterministically by root).
     let mut comp_nodes: HashMap<usize, Vec<usize>> = HashMap::new();
     for u in 0..n_nodes {
         let r = uf_find(&mut parent, u);
         comp_nodes.entry(r).or_default().push(u);
     }
-    let mut comp_loops: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (li, &(u, v)) in loop_node_pair.iter().enumerate() {
-        if u == v {
-            loops[li].direct_fraction = 1.0;
-            loops[li].direct_spring_k = 0.0;
-            loops[li].hub_size = 1;
-            continue;
+    for l in loops.iter() {
+        let u0 = bin_to_node[&(l.bin1 as usize)];
+        let v0 = bin_to_node[&(l.bin2 as usize)];
+        let (u, v) = if u0 <= v0 { (u0, v0) } else { (v0, u0) };
+        if u != v {
+            let r = uf_find(&mut parent, u);
+            comp_edges.entry(r).or_default().push((u, v));
         }
-        let r = uf_find(&mut parent, u);
-        comp_loops.entry(r).or_default().push(li);
     }
 
-    let mut hub_roots: Vec<usize> = comp_loops.keys().copied().collect();
+    let mut pairs_to_measure: Vec<(usize, usize)> = Vec::new();
+    let mut hub_roots: Vec<usize> = comp_edges.keys().copied().collect();
     hub_roots.sort_unstable();
-
-    // Helper: solve a subgraph given sorted global node IDs `sub_nodes` and query pairs `query_pairs`.
-    let solve_subgraph = |sub_nodes: &[usize],
-                          called_set: &HashSet<(usize, usize)>|
-     -> HashMap<(usize, usize), (f64, f64)> {
-        let k = sub_nodes.len();
-        let sub_pos: Vec<f64> = sub_nodes.iter().map(|&gn| node_pos_bp[gn]).collect();
-
-        let mut cand_edges: Vec<(usize, usize)> = Vec::new();
-        let mut cand_ratios: Vec<f64> = Vec::new();
-        for a in 0..k {
-            for b in (a + 1)..k {
-                let ga = sub_nodes[a];
-                let gb = sub_nodes[b];
-                let is_called = called_set.contains(&(ga, gb));
-                let (r_obs, z) =
-                    measure_poly_patch_ratio(mat, mask, model, node_bin[ga], node_bin[gb], w_q, max_d);
-                // Candidate edge gating: called loop edges + uncalled pairs passing statistical guard.
-                if is_called || (z >= 2.5 && r_obs >= 1.3) {
-                    cand_edges.push((a, b));
-                    cand_ratios.push(r_obs);
+    for root in hub_roots {
+        let nodes = &comp_nodes[&root];
+        if nodes.len() <= MAX_DENSE_CACHE_K {
+            for a in 0..nodes.len() {
+                for b in (a + 1)..nodes.len() {
+                    let ga = nodes[a];
+                    let gb = nodes[b];
+                    pairs_to_measure.push((ga.min(gb), ga.max(gb)));
+                }
+            }
+        } else {
+            let mut uniq_e = comp_edges[&root].clone();
+            uniq_e.sort_unstable();
+            uniq_e.dedup();
+            for (u, v) in uniq_e {
+                let ego = build_ego_nodes(u, v, &adj);
+                for a in 0..ego.len() {
+                    for b in (a + 1)..ego.len() {
+                        pairs_to_measure.push((ego[a], ego[b]));
+                    }
                 }
             }
         }
+    }
+    pairs_to_measure.sort_unstable();
+    pairs_to_measure.dedup();
 
-        let (ks, fracs) = solve_hub_network(&sub_pos, model.alpha_psf, &cand_edges, &cand_ratios);
-        let mut res_map = HashMap::with_capacity(cand_edges.len());
-        for (idx, &(a, b)) in cand_edges.iter().enumerate() {
-            res_map.insert((sub_nodes[a], sub_nodes[b]), (ks[idx], fracs[idx]));
-        }
-        res_map
-    };
-
-    // 3. Solve all hubs in parallel (100% deterministic because each hub writes disjoint loop indices).
-    let per_hub_updates: Vec<Vec<(usize, f64, f64, usize)>> = hub_roots
+    let pair_vec: Vec<(NodeEdge, PatchStats)> = pairs_to_measure
         .into_par_iter()
-        .map(|root| {
-            let nodes = &comp_nodes[&root];
-            let l_indices = &comp_loops[&root];
-            let hub_k = nodes.len();
-
-            let mut called_set: HashSet<(usize, usize)> = HashSet::with_capacity(l_indices.len());
-            for &li in l_indices {
-                called_set.insert(loop_node_pair[li]);
-            }
-
-            let mut updates = Vec::with_capacity(l_indices.len());
-            if hub_k <= MAX_HUB_K {
-                let mut sorted_nodes = nodes.clone();
-                sorted_nodes.sort_unstable();
-                let res_map = solve_subgraph(&sorted_nodes, &called_set);
-                for &li in l_indices {
-                    let key = loop_node_pair[li];
-                    let (kv, df) = res_map.get(&key).copied().unwrap_or((0.0, 1.0));
-                    updates.push((li, kv, df, hub_k));
-                }
-            } else {
-                // Large hub (`K > MAX_HUB_K`): solve each unique edge on its deterministic `<= MAX_HUB_K`
-                // 2-hop / strongest-neighbor ego-subgraph (preserving all incident triangles!).
-                let mut unique_edges: Vec<(usize, usize)> = called_set.iter().copied().collect();
-                unique_edges.sort_unstable();
-                let mut edge_cache: HashMap<(usize, usize), (f64, f64)> =
-                    HashMap::with_capacity(unique_edges.len());
-
-                for &(u, v) in &unique_edges {
-                    let mut ego_set: HashSet<usize> = HashSet::with_capacity(MAX_HUB_K);
-                    ego_set.insert(u);
-                    ego_set.insert(v);
-                    // First prioritize common 1-hop neighbors (all triangles incident to `(u, v)`!).
-                    let u_nbrs: HashSet<usize> = adj[u].iter().map(|&(nb, _)| nb).collect();
-                    let mut common: Vec<(usize, f64)> = adj[v]
-                        .iter()
-                        .filter(|&&(nb, _)| u_nbrs.contains(&nb))
-                        .copied()
-                        .collect();
-                    common.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    for (nb, _) in common {
-                        if ego_set.len() >= MAX_HUB_K {
-                            break;
-                        }
-                        ego_set.insert(nb);
-                    }
-                    // Then add strongest 1-hop neighbors of `u` and `v`.
-                    let mut one_hop: Vec<(usize, f64)> = Vec::new();
-                    one_hop.extend_from_slice(&adj[u]);
-                    one_hop.extend_from_slice(&adj[v]);
-                    one_hop.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    for (nb, _) in one_hop {
-                        if ego_set.len() >= MAX_HUB_K {
-                            break;
-                        }
-                        ego_set.insert(nb);
-                    }
-                    let mut ego_nodes: Vec<usize> = ego_set.into_iter().collect();
-                    ego_nodes.sort_unstable();
-                    let sub_map = solve_subgraph(&ego_nodes, &called_set);
-                    let val = sub_map.get(&(u, v)).copied().unwrap_or((0.0, 1.0));
-                    edge_cache.insert((u, v), val);
-                }
-
-                for &li in l_indices {
-                    let key = loop_node_pair[li];
-                    let (kv, df) = edge_cache.get(&key).copied().unwrap_or((0.0, 1.0));
-                    updates.push((li, kv, df, hub_k));
-                }
-            }
-            updates
+        .map(|(u, v)| {
+            let bi = node_bin[u].min(node_bin[v]);
+            let bj = node_bin[u].max(node_bin[v]);
+            let st = measure_poly_patch_ratio(mat, mask, model, bi, bj, w_q, max_d);
+            ((u, v), st)
         })
         .collect();
+    let pair_stats: HashMap<NodeEdge, PatchStats> = pair_vec.into_iter().collect();
 
-    for hub_u in per_hub_updates {
-        for (li, kv, df, hk) in hub_u {
-            loops[li].direct_spring_k = kv;
-            loops[li].direct_fraction = df;
-            loops[li].hub_size = hk;
-        }
-    }
+    let cache = ChromHubCache {
+        chrom: mat.chrom.clone(),
+        alpha_psf: model.alpha_psf,
+        bin_to_node,
+        node_pos_bp,
+        summit_stats,
+        pair_stats,
+    };
+
+    annotate_loops_from_cache(&cache, loops);
+    cache
 }
 
 #[cfg(test)]
@@ -808,5 +1115,100 @@ mod tests {
                 fracs[e]
             );
         }
+    }
+
+    #[test]
+    fn low_ratio_edges_get_zero_spring_and_zero_direct_fraction() {
+        // K = 2 isolated edge with r_obs <= 1.05 must yield k = 0 and direct_fraction = 0.0.
+        let (k2, f2) = solve_hub_network(&[0.0, 50_000.0], 1.2, &[(0, 1)], &[1.02]);
+        assert_eq!(k2[0], 0.0);
+        assert_eq!(f2[0], 0.0);
+
+        // K = 3 hub with one un-enriched edge (r_obs = 1.01) must yield k = 0 and direct_fraction = 0.0 on that edge.
+        let (k3, f3) = solve_hub_network(
+            &[0.0, 40_000.0, 80_000.0],
+            1.2,
+            &[(0, 1), (1, 2), (0, 2)],
+            &[4.0, 1.01, 1.01],
+        );
+        assert!(k3[0] > 0.0 && f3[0] > 0.8);
+        assert_eq!(k3[1], 0.0);
+        assert_eq!(f3[1], 0.0);
+        assert_eq!(k3[2], 0.0);
+        assert_eq!(f3[2], 0.0);
+    }
+
+    #[test]
+    fn two_hop_ego_subgraph_reaches_second_hop_neighbors() {
+        // Chain 0 -- 1 -- 2 -- 3 -- 4: edge (0, 1) has 1-hop neighbor 2 and 2-hop neighbor 3.
+        let adj = vec![
+            vec![(1, 50.0)],
+            vec![(0, 50.0), (2, 40.0)],
+            vec![(1, 40.0), (3, 30.0)],
+            vec![(2, 30.0), (4, 20.0)],
+            vec![(3, 20.0)],
+        ];
+        let ego = build_ego_nodes(0, 1, &adj);
+        assert_eq!(ego, vec![0, 1, 2, 3], "2-hop BFS must include 3 (2-hop) and not 4 (3-hop)");
+    }
+
+    #[test]
+    fn post_fdr_cache_reannotation_splits_pruned_hub_cleanly() {
+        let mut bin_to_node = HashMap::new();
+        bin_to_node.insert(10, 0);
+        bin_to_node.insert(50, 1);
+        bin_to_node.insert(90, 2);
+        let mut summit_stats = HashMap::new();
+        summit_stats.insert((10, 50), (6.0, 12.0, 40.0));
+        summit_stats.insert((50, 90), (6.0, 12.0, 40.0));
+        let mut pair_stats = HashMap::new();
+        pair_stats.insert((0, 1), (6.0, 12.0, 40.0));
+        pair_stats.insert((1, 2), (6.0, 12.0, 40.0));
+        pair_stats.insert((0, 2), (1.0, 0.0, 2.0));
+        let cache = ChromHubCache {
+            chrom: "chr1".into(),
+            alpha_psf: 1.2,
+            bin_to_node,
+            node_pos_bp: vec![10_500.0, 50_500.0, 90_500.0],
+            summit_stats,
+            pair_stats,
+        };
+        let make_loop = |b1: u32, b2: u32| BiophysicalLoop {
+            chrom: "chr1".into(),
+            start1: (b1 as u64) * 1_000,
+            end1: (b1 as u64 + 1) * 1_000,
+            start2: (b2 as u64) * 1_000,
+            end2: (b2 as u64 + 1) * 1_000,
+            bin1: b1,
+            bin2: b2,
+            summit_obs: 40.0,
+            summit_mu0: 5.0,
+            support_obs: 100.0,
+            support_mu_null: 20.0,
+            rel_occupancy: 1.0,
+            extrusion_pred: 0.5,
+            extrusion_fraction: 0.5,
+            affinity_occupancy: 0.5,
+            lrt: 50.0,
+            p_value: 1e-10,
+            q_value: 1e-8,
+            halo_deviance_frac: 0.5,
+            component_tethers: 1,
+            abs_loop_prob: 0.1,
+            direct_fraction: 0.0,
+            direct_spring_k: 0.0,
+            hub_size: 0,
+        };
+        let mut loops = vec![make_loop(10, 50), make_loop(50, 90)];
+        annotate_loops_from_cache(&cache, &mut loops);
+        assert_eq!(loops[0].hub_size, 3);
+        assert_eq!(loops[1].hub_size, 3);
+
+        // Drop second loop (simulating global BH-FDR pruning) and re-annotate from cache.
+        loops.pop();
+        annotate_loops_from_cache(&cache, &mut loops);
+        assert_eq!(loops[0].hub_size, 2);
+        assert!(loops[0].direct_spring_k > 0.0);
+        assert!((loops[0].direct_fraction - 1.0).abs() < 1e-9);
     }
 }

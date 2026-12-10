@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -11,9 +11,11 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use rusty_loops_core::caller::{
-    BiophysicalConfig, apply_global_bh_fdr, call_chrom_biophysical, write_barriers_bed,
-    write_loops_bedpe, write_stripes_bed, write_sv_bedpe,
+    BiophysicalConfig, apply_global_bh_fdr, call_chrom_biophysical, write_barriers_bed_header,
+    write_chrom_barriers_bed, write_chrom_stripes_bed, write_loops_bedpe, write_stripes_bed_header,
+    write_sv_bedpe,
 };
+use rusty_loops_core::hub_network::{ChromHubCache, annotate_hub_network_from_caches};
 use rusty_loops_core::io::{
     CoolerLoadOptions, CoolerReader, PairsLoadOptions, load_pairs_file, read_chrom_sizes,
 };
@@ -29,7 +31,7 @@ struct Cli {
     /// Input `.mcool`/`.cool` URI (e.g. `file.mcool::resolutions/1000`) or `.pairs`/`.pairs.gz`
     input: String,
 
-    /// Output loops BEDPE path
+    /// Output loops BEDPE path (`-` writes to stdout)
     #[arg(short = 'o', long = "output")]
     output: PathBuf,
 
@@ -81,6 +83,22 @@ struct Cli {
     #[arg(long = "z-init", default_value_t = 3.5)]
     z_init: f64,
 
+    /// Minimum fold enrichment at loop summit over local null background (default: 1.5)
+    #[arg(long = "min-summit-fold", default_value_t = 1.5)]
+    min_summit_fold: f64,
+
+    /// L1 barrier sparsity z-score threshold (default: 3.5)
+    #[arg(long = "barrier-l1-z", default_value_t = 3.5)]
+    barrier_l1_z: f64,
+
+    /// L1 directional extrusion stripe sparsity z-score threshold (default: 6.0)
+    #[arg(long = "stripe-l1-z", default_value_t = 6.0)]
+    stripe_l1_z: f64,
+
+    /// Effective chromatin persistence length l_p in bp for Rouse-bridge PSF (default: 1500)
+    #[arg(long = "lp-bp", default_value_t = 1500.0)]
+    lp_bp: f64,
+
     /// Cooler balancing weight column name used for masked-bin detection and warm-start
     #[arg(long = "weight-name", default_value = "weight")]
     weight_name: String,
@@ -111,6 +129,7 @@ fn main() -> Result<()> {
 
     let level = if cli.verbose { "info" } else { "warn" };
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level)))
         .with_target(true)
         .init();
@@ -124,6 +143,30 @@ fn main() -> Result<()> {
 
     if !cli.fdr.is_finite() || cli.fdr <= 0.0 || cli.fdr > 1.0 {
         bail!("--fdr must be finite and in (0, 1], got {}", cli.fdr);
+    }
+    if !cli.z_init.is_finite() || cli.z_init <= 0.0 {
+        bail!("--z-init must be finite and > 0, got {}", cli.z_init);
+    }
+    if !cli.min_summit_fold.is_finite() || cli.min_summit_fold < 1.0 {
+        bail!(
+            "--min-summit-fold must be finite and >= 1.0, got {}",
+            cli.min_summit_fold
+        );
+    }
+    if !cli.barrier_l1_z.is_finite() || cli.barrier_l1_z <= 0.0 {
+        bail!(
+            "--barrier-l1-z must be finite and > 0, got {}",
+            cli.barrier_l1_z
+        );
+    }
+    if !cli.stripe_l1_z.is_finite() || cli.stripe_l1_z <= 0.0 {
+        bail!(
+            "--stripe-l1-z must be finite and > 0, got {}",
+            cli.stripe_l1_z
+        );
+    }
+    if !cli.lp_bp.is_finite() || cli.lp_bp <= 0.0 {
+        bail!("--lp-bp must be finite and > 0, got {}", cli.lp_bp);
     }
     if let Some(r) = cli.resolution
         && r == 0
@@ -156,8 +199,12 @@ fn main() -> Result<()> {
 
     let t0 = Instant::now();
     let mut cfg = BiophysicalConfig::default();
+    cfg.model1d.barrier_l1_z = cli.barrier_l1_z;
+    cfg.model1d.stripe_l1_z = cli.stripe_l1_z;
     cfg.deconvolve.fdr = cli.fdr;
     cfg.deconvolve.z_init = cli.z_init;
+    cfg.deconvolve.min_summit_fold = cli.min_summit_fold;
+    cfg.deconvolve.psf.lp_bp = cli.lp_bp;
     cfg.deconvolve.min_dist_bp = cli.min_dist_bp;
     cfg.deconvolve.max_dist_bp = cli.max_dist_bp;
     cfg.deconvolve.quarantine_sv = !cli.no_sv_quarantine;
@@ -169,12 +216,62 @@ fn main() -> Result<()> {
         || cli.input.ends_with(".pairs.gz")
         || cli.input.ends_with(".pairs.bgz");
 
+    // Stream barriers and stripes per chromosome so `Model1D` is dropped immediately after each chrom.
+    let mut barriers_writer = match &cli.barriers_out {
+        Some(p) => {
+            let mut w = BufWriter::new(File::create(p)?);
+            write_barriers_bed_header(&mut w)?;
+            Some(w)
+        }
+        None => None,
+    };
+    let mut stripes_writer = match &cli.stripes_out {
+        Some(p) => {
+            let mut w = BufWriter::new(File::create(p)?);
+            write_stripes_bed_header(&mut w)?;
+            Some(w)
+        }
+        None => None,
+    };
+    let mut barrier_id = 0usize;
+    let mut stripe_id = 0usize;
+
     let mut all_loops = Vec::new();
     let mut all_svs = Vec::new();
-    let mut all_results = Vec::new();
+    let mut hub_caches: HashMap<String, ChromHubCache> = HashMap::new();
     let mut ps_pool: Option<GenomePsPool> = None;
     let mut total_m_eff = 0usize;
     let mut n_chroms_run = 0usize;
+
+    let mut record_chrom = |r: rusty_loops_core::caller::ChromBiophysicalResult| -> Result<()> {
+        total_m_eff += r.output.m_eff;
+        n_chroms_run += 1;
+        all_loops.extend(r.output.loops);
+        all_svs.extend(r.output.sv_candidates);
+        if let Some(cache) = r.output.hub_cache {
+            hub_caches.insert(r.chrom.clone(), cache);
+        }
+        if cli.scaling_out.is_some() {
+            let has_st =
+                !r.model.active_right_stripes.is_empty() || !r.model.active_left_stripes.is_empty();
+            let pool = ps_pool
+                .get_or_insert_with(|| GenomePsPool::new(r.model.resolution, r.model.ignore_diags));
+            pool.push_chrom(
+                r.scaling,
+                &r.model.p_emp_obs,
+                &r.model.p_emp_denom,
+                r.chrom_len_bp,
+                has_st,
+            );
+        }
+        if let Some(ref mut w) = barriers_writer {
+            write_chrom_barriers_bed(w, &r.chrom, r.chrom_len_bp, &r.model, &mut barrier_id)?;
+        }
+        if let Some(ref mut w) = stripes_writer {
+            write_chrom_stripes_bed(w, &r.chrom, r.chrom_len_bp, &r.model, &mut stripe_id)?;
+        }
+        Ok(())
+    };
 
     if is_pairs {
         let res = cli
@@ -199,26 +296,7 @@ fn main() -> Result<()> {
         )?;
         for bundle in bundles {
             let r = call_chrom_biophysical(&bundle, &cfg);
-            total_m_eff += r.output.m_eff;
-            n_chroms_run += 1;
-            all_loops.extend(r.output.loops.clone());
-            all_svs.extend(r.output.sv_candidates.clone());
-            if cli.scaling_out.is_some() {
-                let has_st =
-                    !r.model.active_right_stripes.is_empty() || !r.model.active_left_stripes.is_empty();
-                let pool = ps_pool
-                    .get_or_insert_with(|| GenomePsPool::new(r.model.resolution, r.model.ignore_diags));
-                pool.push_chrom(
-                    r.scaling.clone(),
-                    &r.model.p_emp_obs,
-                    &r.model.p_emp_denom,
-                    r.chrom_len_bp,
-                    has_st,
-                );
-            }
-            if cli.barriers_out.is_some() || cli.stripes_out.is_some() {
-                all_results.push(r);
-            }
+            record_chrom(r)?;
         }
     } else {
         let reader = CoolerReader::open(&cli.input, cli.resolution)?;
@@ -250,40 +328,29 @@ fn main() -> Result<()> {
                 "Loaded chromosome f32 banded CSR"
             );
             let r = call_chrom_biophysical(&bundle, &cfg);
-            total_m_eff += r.output.m_eff;
-            n_chroms_run += 1;
-            all_loops.extend(r.output.loops.clone());
-            all_svs.extend(r.output.sv_candidates.clone());
-            if cli.scaling_out.is_some() {
-                let has_st =
-                    !r.model.active_right_stripes.is_empty() || !r.model.active_left_stripes.is_empty();
-                let pool = ps_pool
-                    .get_or_insert_with(|| GenomePsPool::new(r.model.resolution, r.model.ignore_diags));
-                pool.push_chrom(
-                    r.scaling.clone(),
-                    &r.model.p_emp_obs,
-                    &r.model.p_emp_denom,
-                    r.chrom_len_bp,
-                    has_st,
-                );
-            }
-            if cli.barriers_out.is_some() || cli.stripes_out.is_some() {
-                all_results.push(r);
-            }
+            record_chrom(r)?;
         }
     }
 
-    // Apply genome-wide BH-FDR across all processed chromosomes to control global FDR strictly.
-    if n_chroms_run > 1 {
-        apply_global_bh_fdr(&mut all_loops, total_m_eff, cfg.deconvolve.fdr);
+    if let Some(ref mut w) = barriers_writer {
+        w.flush()?;
+    }
+    if let Some(ref mut w) = stripes_writer {
+        w.flush()?;
     }
 
-    write_loops_bedpe(BufWriter::new(File::create(&cli.output)?), &all_loops)?;
-    if let Some(ref p) = cli.barriers_out {
-        write_barriers_bed(BufWriter::new(File::create(p)?), &all_results)?;
+    // Apply genome-wide BH-FDR across all processed chromosomes and re-annotate polymer hubs
+    // on the exact surviving globally FDR-filtered loop set.
+    if n_chroms_run > 1 {
+        apply_global_bh_fdr(&mut all_loops, total_m_eff, cfg.deconvolve.fdr);
+        annotate_hub_network_from_caches(&hub_caches, &mut all_loops);
     }
-    if let Some(ref p) = cli.stripes_out {
-        write_stripes_bed(BufWriter::new(File::create(p)?), &all_results)?;
+
+    if cli.output.as_os_str() == "-" {
+        let stdout = std::io::stdout();
+        write_loops_bedpe(BufWriter::new(stdout.lock()), &all_loops)?;
+    } else {
+        write_loops_bedpe(BufWriter::new(File::create(&cli.output)?), &all_loops)?;
     }
     if let Some(ref p) = cli.sv_out {
         write_sv_bedpe(BufWriter::new(File::create(p)?), &all_svs)?;

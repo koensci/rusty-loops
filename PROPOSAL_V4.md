@@ -76,17 +76,16 @@ For each called loop edge $(u, v)$ in the hub:
 3. Convert $D_{uv}^{\text{bystander}}$ into the bystander-predicted contact enhancement:
    $$R_{uv}^{\text{bystander}} = \left(\frac{\sigma_c^2 + D_{uv}^{(0)}}{\sigma_c^2 + D_{uv}^{\text{bystander}}}\right)^{3/2} \ge 1.0$$
 4. Define the **Direct-Coupling Fraction** $\phi_{\text{direct}}(u, v) \in [0, 1]$:
-   $$\phi_{\text{direct}}(u, v) = \begin{cases} 1.0 & \text{if } K = 2 \text{ or } R_{uv}^{\text{obs}} \le 1.05 \\ \operatorname{clip}_{[0, 1]}\!\left(\dfrac{R_{uv}^{\text{obs}} - R_{uv}^{\text{bystander}}}{R_{uv}^{\text{obs}} - 1}\right) & \text{otherwise} \end{cases}$$
-   *Note on asynchronous fractional occupancy:* Because real chromatin loops exist in `~5–20%` of cells (asynchronously), a single-Gaussian equilibrium network can slightly overestimate simultaneous transitivity when $R_{AB}$ and $R_{BC}$ are very large (`> 10×`). We therefore test this exact formula directly on an **asynchronous 3D Langevin polymer pure-bystander triangle** vs. **direct 3-way clique** in Gate 5a below (and can report both `direct_spring_k` and `direct_fraction` as non-destructive annotations — never silently deleting loops from BEDPE!).
+   $$\phi_{\text{direct}}(u, v) = \begin{cases} 0.0 & \text{if } R_{uv}^{\text{obs}} \le 1.05 \\ 1.0 & \text{if } K = 2 \text{ and } R_{uv}^{\text{obs}} > 1.05 \\ \operatorname{clip}_{[0, 1]}\!\left(\dfrac{R_{uv}^{\text{obs}} - R_{uv}^{\text{bystander}}}{R_{uv}^{\text{obs}} - 1}\right) & \text{otherwise} \end{cases}$$
+   *Note on asynchronous fractional occupancy & post-FDR consistency:* Because real chromatin loops exist in `~5–20%` of cells (asynchronously), a single-Gaussian equilibrium network can overestimate simultaneous transitivity when $R_{AB}$ and $R_{BC}$ are very large (`> 10×`). We therefore test this exact formula directly on an **asynchronous 3D Langevin polymer pure-bystander triangle** vs. **direct 3-way clique** in Gate 5a below (and report both `direct_spring_k` and `direct_fraction` as non-destructive annotations — never silently deleting loops from BEDPE!). In v4.1, called edges are evaluated at their exact strongest-LRT summit `(bin1, bin2)`, uncalled background pairs require `obs >= 4 && z >= 3.0 && r_obs >= 1.5` with adaptive shrinkage `c0 = (0.25 * exp).clamp(0.5, 2.0)`, `K > 48` uses true 2-hop BFS ego-subgraphs, and lightweight `ChromHubCache` re-annotates hubs *after* `apply_global_bh_fdr`.
 
 ---
 
 ## Upgrade 2: Biophysically Calibrated Absolute Looping Probability (`abs_loop_prob`, AbLE Bridge)
 
-### 2.1 Exact Sheared PSF Excess Integral & Analytic Tail-Bridged $Z_{\text{1kb}}$
-In AbLE (Jusuf et al. / Mirny Lab), absolute single-cell looping probability $p_{\text{loop}} \in [0, 1]$ is proportional to the **background-subtracted balanced contact probability integrated over the 2D loop peak**. Inside `solve_component_omp`, we compute the exact visibility-normalized, barrier-sheared excess integral directly from `active_final[idx].supp`:
-$$\Delta M_{ab}^{\text{int}} = f_{ab} \sum_{e \in \text{PSF}(a, b)} \frac{e.\text{unit\_mu}}{v_{e.i} v_{e.j}}$$
-(preserving exact `shear` at CTCF TAD corners so corners are never overestimated by `2×–3×`!).
+### 2.1 Fixed Physical-Radius Un-Pedestaled Excess Integral (`R_able = 5 kb`) & Analytic Tail-Bridged $Z_{\text{1kb}}$
+In AbLE (Jusuf et al. / Mirny Lab), absolute single-cell looping probability $p_{\text{loop}} \in [0, 1]$ is proportional to the **background-subtracted balanced contact probability integrated over a fixed physical radius around the 2D loop peak**. Inside `solve_component_omp`, we integrate the **un-pedestaled** visibility-normalized excess over the fixed physical circle $B(a, b;\, R_{\text{able}} = 5\text{ kb})$ (always including `(a, b)` at `res > 5 kb`, subtracting only pre-pedestal overlapping neighbor tethers, with `max(0, ...)` outside the pixel sum for zero noise-floor bias and exact distance/resolution invariance):
+$$I_{\text{able}}(a, b) = \max\!\left(0,\; \sum_{(i, j) \in B(a, b;\, 5\text{ kb})} \frac{Y_{ij} - \mu_{\text{bg+stripe}}(i, j) - \mu_{\text{other\_tethers,pre}}(i, j)}{v_i v_j}\right)$$
 
 To normalize $\Delta M_{ab}^{\text{int}}$ into a **100% depth-invariant, resolution-invariant, `max_d`-invariant** 1 kb-equivalent cis probability integral $S_{\text{AbLE}}(a, b) = \Delta M_{ab}^{\text{int}} / Z_{\text{1kb}}$:
 1. Convert the post-Sinkhorn unconditioned empirical decay `p_emp[d]` into continuous contact density $\rho_0(s_d) = P_{\text{emp}}(d) / \text{res}^2$ over valid interior diagonals $s_{\text{lo}} = \max(4\text{ kb}, \max(2, \text{ignore\_diags})\cdot \text{res})$ to $s_{\text{hi}} = \min(2\text{ Mb}, \text{max\_d}\cdot \text{res})$.
@@ -103,27 +102,28 @@ To normalize $\Delta M_{ab}^{\text{int}}$ into a **100% depth-invariant, resolut
 Compute `p_emp_obs[d] = sum_i Y_{i, i+d}` and `p_emp_denom[d] = sum_i v_i v_{i+d}` **once at the end of `fit_single_scale`** (after the final `damped_nb_sinkhorn_step`, with **no `B_bg`**, **no `inv_comp`**, **no `dP1`**) so multigrid `<= 2 kb` and cold-start `>= 5 kb` runs produce strictly identical unconditioned $P_{\text{emp}}(s)$ curves.
 
 ### 3.2 Non-Empty Weighted-Abscissa Log-Space Local-Quadratic Derivative
-1. Bin $P_{\text{emp}}(d)$ onto `24` log-bins/decade from $s_{\min} = \max(2 \cdot \text{res}, 4\text{ kb})$ to $s_{\max} = \min(\text{max\_dist\_bp}, 5\text{ Mb})$. Retain only non-empty bins (`obs > 0 && denom > 0`), storing each bin's **denominator-weighted mean log-distance** $\bar{u}_b = \frac{\sum_{d\in b}\text{den}_d \ln(d\cdot\text{res})}{\sum_{d\in b}\text{den}_d}$ and $\ln P_b = \ln(\sum_{d\in b}\text{obs}_d / \sum_{d\in b}\text{den}_d)$.
+1. Bin $P_{\text{emp}}(d)$ onto `24` log-bins/decade from $s_{\min} = \max(2 \cdot \text{res}, 2\text{ kb})$ to $s_{\max} = \min(\text{max\_dist\_bp}, 5\text{ Mb})$. Retain only non-empty bins (`obs > 0 && denom > 0`), storing each bin's **denominator-weighted mean log-distance** $\bar{u}_b = \frac{\sum_{d\in b}\text{den}_d \ln(d\cdot\text{res})}{\sum_{d\in b}\text{den}_d}$ and $\ln P_b = \ln(\sum_{d\in b}\text{obs}_d / \sum_{d\in b}\text{den}_d)$.
 2. At each non-empty log-bin $\bar{u}_b$, fit a Gaussian-weighted local quadratic ($\sigma_u = 0.22$) to obtain smooth $g(s_b) = \mathrm{d}\ln P/\mathrm{d}\ln s$.
 
 ### 3.3 Two-Sided Interior Hump Detection & Normalized Genome Pooling
-1. **Extrusion shoulder peak** $s_{\text{peak}}$ (`unanchored_loop_size_bp`): local maximum of $g(s)$ strictly inside `[25 kb, min(1.0 Mb, 0.65 * s_max)]` (protecting against right-boundary leverage and A/B compartment flattening) maximizing two-sided prominence $\min(\text{prom}_{\text{left}}, \text{prom}_{\text{right}})$, where $\text{prom}_{\text{left}} = g(s_{\text{peak}}) - \min_{s < s_{\text{peak}}} g(s)$ and $\text{prom}_{\text{right}} = g(s_{\text{peak}}) - \min_{s > s_{\text{peak}}} g(s)$.
-2. **Detection criterion:** `extrusion_shoulder_detected = (prom_left >= 0.04 && prom_right >= 0.03)`. (Kills monotonic rises and boundary artifacts on `RAD21-AID`!)
-3. **Short-scale dip** $s_{\text{dip}}$ (`dip_scale_bp`): argmin of $g(s)$ in `[s_min, s_peak)`. Only report `est_loop_density_per_mb = 1e6 * v0_eff / s_dip^2` (`v0_eff = 1,500 bp`, user-overridable via `--capture-len-bp`, absorbing Polovnikov & Starkov's $O(1)$ geometric prefactor) when `extrusion_shoulder_detected == true` AND $s_{\text{dip}}$ is a **strict interior local minimum** (`g[d] <= g[d-1] && g[d] < g[d+1]`, naturally `0.0` at coarse `>= 5 kb` resolutions where the dip is unresolvable!).
-4. **Streaming genome-wide pooling:** Accumulate only lightweight per-chromosome `ChromScalingSummary` rows plus `Z_1kb`-normalized pooled `P(s)` across chromosomes with `chrom_len_bp >= s_max` (preventing contig-length/ploidy step jumps and keeping RAM `< 1.5 GB`). Compute the `GENOME` row's `anchored_lambda_bp` as the median across chromosomes with active stripes and re-fit `alpha_psf` on pooled $P_{\text{genome}}$.
+1. **Extrusion shoulder peak** $s_{\text{peak}}$ (`global_loop_scale_bp`, measuring global cohesin-extruded loop/TAD scale across all cis contacts): local maximum of $g(s)$ strictly inside `[25 kb, min(1.0 Mb, 0.65 * s_max)]` (protecting against right-boundary leverage and A/B compartment flattening) maximizing two-sided prominence $\min(\text{prom}_{\text{left}}, \text{prom}_{\text{right}})$, where $\text{prom}_{\text{left}} = g(s_{\text{peak}}) - \min_{s \in [10\text{ kb}, s_{\text{peak}})} g(s)$ and $\text{prom}_{\text{right}} = g(s_{\text{peak}}) - \min_{s > s_{\text{peak}}} g(s)$.
+2. **Detection criterion:** `extrusion_shoulder_detected = (prom_left >= 0.12 && prom_right >= 0.12)`. (Cleanly rejects cohesin-depleted compartment fluctuations `0.00–0.09` while preserving interphase shoulders `0.30–0.85`!)
+3. **Short-scale dip** $s_{\text{dip}}$ (`dip_scale_bp`): separate argmin scan of $g(s)$ over `[s_min, s_peak)` (so 1 kb Micro-C cleanly reports its `~3 kb` fiber/capture dip without contaminating `[10 kb, s_peak)` prominence). Only report `est_loop_density_per_mb = 1e6 * v0_eff / s_dip^2` (`v0_eff = 1,500 bp`, user-overridable via `--capture-len-bp`) when `extrusion_shoulder_detected == true` AND $s_{\text{dip}}$ is a **strict interior local minimum `>= 8 kb`** (the Hi-C Polovnikov & Starkov regime).
+4. **Streaming genome-wide pooling:** Accumulate only lightweight per-chromosome `PsScalingSummary` rows plus `Z_1kb`-normalized pooled `P(s)` across chromosomes with `chrom_len_bp >= s_max` (preventing contig-length/ploidy step jumps and keeping RAM `< 1.5 GB`). Compute the `GENOME` row's `anchored_lambda_bp` as the median across chromosomes with active stripes, `z_1kb` as the median across pooled chromosomes, and re-fit `alpha_psf` on pooled $P_{\text{genome}}$.
 
 ---
 
 ## Output & CLI Changes (100% Backward-Compatible Extensions)
-- **Loops BEDPE (`-o`):** Append 4 clean biophysical columns at the end (preserving all 23 existing columns in exact order):
+- **Loops BEDPE (`-o`, supports `-` for stdout):** Append 4 clean biophysical columns at the end (preserving all 23 existing columns in exact order):
   - `abs_loop_prob` (calibrated single-cell looping probability $\in [0, 1]$)
   - `direct_fraction` (leave-one-spring-out direct vs. transitive bystander fraction $\in [0, 1]$)
   - `direct_spring_k` (HIPPS-DIMES fitted direct spring constant $k_{uv} \ge 0$)
   - `hub_size` (number of anchors $K$ in this loop's connected polymer hub)
 - **New optional CLI flags:**
-  - `--scaling-out <PATH>`: writes per-chromosome + `GENOME` pooled $P(s)$ log-derivative summary TSV (`chrom`, `unanchored_loop_size_bp`, `dip_scale_bp`, `peak_slope`, `dip_slope`, `shoulder_prominence`, `extrusion_shoulder_detected`, `est_loop_density_per_mb`, `anchored_lambda_bp`, `alpha_psf`).
-  - `--able-k <F64>`: override AbLE calibration factor (default calibrated from polymer + live-imaging Micro-C).
+  - `--scaling-out <PATH>`: writes per-chromosome + `GENOME` pooled $P(s)$ log-derivative summary TSV (`chrom`, `global_loop_scale_bp`, `dip_scale_bp`, `peak_slope`, `dip_slope`, `shoulder_prominence`, `extrusion_shoulder_detected`, `est_loop_density_per_mb`, `anchored_lambda_bp`, `alpha_psf`, `z_1kb`).
+  - `--able-k <F64>`: override AbLE calibration factor (default `0.25`, calibrated from polymer + live-imaging Micro-C).
   - `--capture-len-bp <F64>`: override Polovnikov effective capture length $v_0^{\text{eff}}$ in bp (default `1500.0` for Micro-C).
+  - `--min-summit-fold`, `--barrier-l1-z`, `--stripe-l1-z`, `--lp-bp`: validated biophysical tuning parameters.
 
 ---
 

@@ -9,13 +9,95 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
 use thiserror::Error;
+#[cfg(feature = "hdf5-pure")]
 use tracing::{debug, info};
 
 use crate::matrix::{BandMatrix, BinMask, ChromBundle, CoarseCisMatrix};
 
 const PIXEL_READ_CHUNK: u64 = 500_000;
+#[cfg(feature = "hdf5-pure")]
 const CSR_GROW_STEP: usize = 4_000_000;
 const COARSE_COMPARTMENT_BP: u64 = 200_000;
+
+/// Robust low-coverage and repeat bin masking for unbalanced `.cool` and `.pairs`/`.pairs.gz` inputs
+/// where Cooler `bins/weight` is absent or all-NaN.
+///
+/// Computes symmetric cis marginals over `|j - i| >= ignore_diags`, applies a consistency-scaled
+/// floored log-MAD lower cutoff, and masks upper repeat spikes ONLY when a bin ALSO exceeds `5×`
+/// its local `±100 kb` neighborhood median (so contiguous deep capture loci like RCMC are preserved).
+pub fn mask_unbalanced_bins(mat: &BandMatrix, ignore_diags: usize) -> Vec<bool> {
+    let n = mat.n_bins;
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut marg = vec![0.0f64; n];
+    for i in 0..n {
+        let (cols, cnts) = mat.row_slice(i);
+        for (&ju, &c) in cols.iter().zip(cnts.iter()) {
+            let j = ju as usize;
+            if j > i && j - i >= ignore_diags && c.is_finite() && c > 0.0 {
+                let cf = c as f64;
+                marg[i] += cf;
+                marg[j] += cf;
+            }
+        }
+    }
+
+    let mut ln_nz: Vec<f64> = marg
+        .iter()
+        .copied()
+        .filter(|&m| m > 0.0)
+        .map(f64::ln)
+        .collect();
+    if ln_nz.len() < 32 {
+        return marg.into_iter().map(|m| m > 0.0).collect();
+    }
+
+    ln_nz.sort_unstable_by(|a, b| a.total_cmp(b));
+    let med_ln = ln_nz[ln_nz.len() / 2];
+    let mut abs_dev: Vec<f64> = ln_nz.iter().map(|&x| (x - med_ln).abs()).collect();
+    abs_dev.sort_unstable_by(|a, b| a.total_cmp(b));
+    let mad_ln = abs_dev[abs_dev.len() / 2];
+    let sigma_ln = (1.4826 * mad_ln).max(0.25);
+
+    let med_val = med_ln.exp();
+    let min_floor = if med_val >= 3.0 { 3.0 } else { 1.0 };
+    let lower_cut = (med_ln - 3.0 * sigma_ln).exp().max(min_floor);
+    let upper_global = (med_ln + 6.0 * sigma_ln).exp();
+
+    let w_loc = ((25_000u64 / mat.resolution.max(1)) as usize).clamp(10, 50);
+    let mut valid = vec![false; n];
+    let mut loc_buf: Vec<f64> = Vec::with_capacity(2 * w_loc + 1);
+    for i in 0..n {
+        let m = marg[i];
+        if m < lower_cut {
+            continue;
+        }
+        if m > upper_global {
+            let lo = i.saturating_sub(w_loc);
+            let hi = (i + w_loc).min(n - 1);
+            loc_buf.clear();
+            for &mv in &marg[lo..=hi] {
+                if mv > 0.0 {
+                    loc_buf.push(mv);
+                }
+            }
+            if !loc_buf.is_empty() {
+                loc_buf.sort_unstable_by(|a, b| a.total_cmp(b));
+                let loc_med = loc_buf[loc_buf.len() / 2];
+                if m > 5.0 * loc_med {
+                    continue;
+                }
+            }
+        }
+        valid[i] = true;
+    }
+
+    if !valid.iter().any(|&v| v) {
+        return marg.into_iter().map(|m| m > 0.0).collect();
+    }
+    valid
+}
 
 #[derive(Debug, Error)]
 pub enum IoError {
@@ -500,14 +582,22 @@ impl CoolerReader {
                         mult_w[i] = if divisive { 1.0 / w } else { w };
                     }
                 }
-                BinMask {
-                    valid,
-                    cooler_weight: Some(mult_w),
-                    ignore_diags,
+                if valid.iter().any(|&v| v) {
+                    BinMask {
+                        valid,
+                        cooler_weight: Some(mult_w),
+                        ignore_diags,
+                    }
+                } else {
+                    BinMask {
+                        valid: mask_unbalanced_bins(&matrix, ignore_diags),
+                        cooler_weight: None,
+                        ignore_diags,
+                    }
                 }
             }
             Err(_) => BinMask {
-                valid: row_has_contact,
+                valid: mask_unbalanced_bins(&matrix, ignore_default),
                 cooler_weight: None,
                 ignore_diags: ignore_default,
             },
@@ -574,8 +664,8 @@ impl CoolerReader {
                 let lr = u1 - bin_start;
                 let lc = u2 - bin_start;
                 if let Some(ref mut cm) = coarse_cis {
-                    let cr = lr / coarse_div;
-                    let cc = lc / coarse_div;
+                    let cr = (((lr as u64) * res_u64) / COARSE_COMPARTMENT_BP) as usize;
+                    let cc = (((lc as u64) * res_u64) / COARSE_COMPARTMENT_BP) as usize;
                     if cr != cc {
                         cm.add_sym(cr, cc, val as f32);
                     }
@@ -596,7 +686,56 @@ impl CoolerReader {
             opts.max_dist_bins,
             &triplets,
         );
-        let mask = BinMask::from_valid(row_has_contact, self.resolution);
+        let ignore_default = BinMask::default_ignore_diags(self.resolution);
+        let weight_path = format!("bins/{}", opts.weight_name);
+        let mask = match grp.dataset(&weight_path) {
+            Ok(ds_w) => {
+                let divisive = ds_w
+                    .attr("divisive_weights")
+                    .ok()
+                    .and_then(|a| {
+                        a.read_scalar::<bool>()
+                            .ok()
+                            .or_else(|| a.read_scalar::<i64>().ok().map(|v| v != 0))
+                    })
+                    .unwrap_or(false);
+                let ignore_diags = ds_w
+                    .attr("ignore_diags")
+                    .ok()
+                    .and_then(|a| a.read_scalar::<i64>().ok())
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(ignore_default)
+                    .max(ignore_default);
+                let raw_w: Vec<f64> = ds_w.read_slice_1d(bin_start..bin_end)?.to_vec();
+                let mut valid = vec![false; n_bins];
+                let mut mult_w = vec![f64::NAN; n_bins];
+                for i in 0..n_bins {
+                    let w = raw_w[i];
+                    if w.is_finite() && w > 0.0 && row_has_contact[i] {
+                        valid[i] = true;
+                        mult_w[i] = if divisive { 1.0 / w } else { w };
+                    }
+                }
+                if valid.iter().any(|&v| v) {
+                    BinMask {
+                        valid,
+                        cooler_weight: Some(mult_w),
+                        ignore_diags,
+                    }
+                } else {
+                    BinMask {
+                        valid: mask_unbalanced_bins(&matrix, ignore_diags),
+                        cooler_weight: None,
+                        ignore_diags,
+                    }
+                }
+            }
+            Err(_) => BinMask {
+                valid: mask_unbalanced_bins(&matrix, ignore_default),
+                cooler_weight: None,
+                ignore_diags: ignore_default,
+            },
+        };
         Ok(ChromBundle {
             matrix,
             mask,
@@ -838,17 +977,13 @@ pub fn load_pairs_file(
         let n_bins = len_bp.div_ceil(res) as usize;
         let trips = triplets_by_chr.remove(&chrom).unwrap_or_default();
         let matrix = BandMatrix::from_triplets(chrom.clone(), len_bp, res, n_bins, max_d, &trips);
-        let mut valid = vec![false; n_bins];
-        for r in 0..n_bins {
-            let (cols, _) = matrix.row_slice(r);
-            if !cols.is_empty() {
-                valid[r] = true;
-                for &c in cols {
-                    valid[c as usize] = true;
-                }
-            }
-        }
-        let mask = BinMask::from_valid(valid, res);
+        let ignore_default = BinMask::default_ignore_diags(res);
+        let valid = mask_unbalanced_bins(&matrix, ignore_default);
+        let mask = BinMask {
+            valid,
+            cooler_weight: None,
+            ignore_diags: ignore_default,
+        };
         let coarse_cis = if len_bp >= 10_000_000 {
             let mut cm = CoarseCisMatrix::zeros(len_bp, COARSE_COMPARTMENT_BP);
             if let Some(cmap) = coarse_by_chr.remove(&chrom) {
@@ -867,4 +1002,97 @@ pub fn load_pairs_file(
         });
     }
     Ok(bundles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn mask_unbalanced_bins_filters_low_cov_and_repeats_but_preserves_capture_locus() {
+        let n = 500usize;
+        let res = 1_000u64;
+        let max_d = 40usize;
+        let mut trips = Vec::new();
+        // Normal background: uniform ~100 contacts per bin (`10` neighbors × `10` reads each).
+        for i in 0..n {
+            if i == 10 {
+                // Single 1-read low-coverage artifact bin.
+                trips.push((10u32, 15u32, 1.0f32));
+                continue;
+            }
+            for d in 2..=11 {
+                if i + d < n && i + d != 10 {
+                    trips.push((i as u32, (i + d) as u32, 5.0f32));
+                }
+            }
+        }
+        // Single isolated repeat spike at bin 250 (`50x` local coverage).
+        for d in 2..=11 {
+            trips.push((250u32, (250 + d) as u32, 400.0f32));
+        }
+        let mat = BandMatrix::from_triplets("chr1".into(), (n as u64) * res, res, n, max_d, &trips);
+        let valid = mask_unbalanced_bins(&mat, 2);
+        assert!(!valid[10], "1-read low-coverage bin must be masked");
+        assert!(!valid[250], "isolated 50x repeat spike must be masked");
+        assert!(valid[100], "normal bin 100 must remain valid");
+        assert!(valid[400], "normal bin 400 must remain valid");
+
+        // Unbalanced capture locus: 400 off-target bins (~6 reads) + 100 contiguous capture bins (~2000 reads).
+        let mut cap_trips = Vec::new();
+        for i in 0..400 {
+            if i + 3 < 400 {
+                cap_trips.push((i as u32, (i + 3) as u32, 3.0f32));
+            }
+        }
+        for i in 400..500 {
+            for d in 2..=11 {
+                if i + d < 500 {
+                    cap_trips.push((i as u32, (i + d) as u32, 100.0f32));
+                }
+            }
+        }
+        let cap_mat = BandMatrix::from_triplets("chrCap".into(), (n as u64) * res, res, n, max_d, &cap_trips);
+        let cap_valid = mask_unbalanced_bins(&cap_mat, 2);
+        let kept_cap = (405..495).filter(|&i| cap_valid[i]).count();
+        assert_eq!(
+            kept_cap, 90,
+            "contiguous deep capture locus must NOT be falsely masked as a repeat"
+        );
+    }
+
+    #[test]
+    fn load_pairs_file_parses_4dn_header_and_cis_contacts() {
+        let tmp_dir = std::env::temp_dir();
+        let path = tmp_dir.join(format!(
+            "rusty_loops_test_pairs_{}.pairs",
+            std::process::id()
+        ));
+        {
+            let mut f = StdFile::create(&path).expect("create temp pairs");
+            writeln!(f, "## pairs format v1.0").unwrap();
+            writeln!(f, "#chromsize: chr1 100000").unwrap();
+            writeln!(f, "#columns: readID chr1 pos1 chr2 pos2 strand1 strand2").unwrap();
+            writeln!(f, "r1\tchr1\t5500\tchr1\t25500\t+\t-").unwrap();
+            writeln!(f, "r2\tchr1\t5600\tchr1\t25400\t+\t-").unwrap();
+            writeln!(f, "r3\tchr1\t5500\tchr2\t10500\t+\t-").unwrap();
+        }
+        let bundles = load_pairs_file(
+            &path,
+            &PairsLoadOptions {
+                resolution: 1_000,
+                max_dist_bins: 50,
+                chrom_filter: vec!["chr1".into()],
+                chrom_sizes: HashMap::new(),
+            },
+        )
+        .expect("load pairs");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].matrix.chrom, "chr1");
+        assert_eq!(bundles[0].matrix.n_bins, 100);
+        assert!((bundles[0].matrix.get(5, 25) - 2.0).abs() < 1e-6);
+        assert!(bundles[0].mask.valid[5] && bundles[0].mask.valid[25]);
+    }
 }

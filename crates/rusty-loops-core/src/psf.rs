@@ -15,7 +15,7 @@ pub struct PolymerPsfConfig {
     pub s_ref_bp: f64,
     /// Minimum taper radius in bins (`2`).
     pub min_r_bins: usize,
-    /// Maximum taper radius in bins (`6` keeps supports compact & fast even at 500 bp).
+    /// Maximum taper radius in bins (`12` keeps supports compact & fast even at 500 bp).
     pub max_r_bins: usize,
 }
 
@@ -81,6 +81,39 @@ pub fn rouse_bridge_raw(
     excess.max(0.0)
 }
 
+/// Interpolate `model.p0` in log-log space to an exact physical separation `s_bp` (in bp),
+/// preserving native counts-per-`res × res`-bin units across all resolutions.
+///
+/// When `s_bp` lies below `d_lo * res` (e.g., `5 kb` evaluated on a `10 kb` map) or above
+/// `max_dist_bins * res`, extrapolates analytically with `model.alpha_psf` anchored at the
+/// nearest valid diagonal (`d_lo = ignore_diags.max(1)` or `max_dist_bins`).
+pub fn p0_at_bp(model: &Model1D, s_bp: f64) -> f64 {
+    let res = model.resolution.max(1) as f64;
+    let max_d = model.max_dist_bins.min(model.p0.len().saturating_sub(1));
+    if max_d == 0 || s_bp <= 0.0 {
+        return 1e-12;
+    }
+    let d_lo_min = model.ignore_diags.max(1).min(max_d);
+    let d_f = s_bp / res;
+    if d_f <= (d_lo_min as f64) {
+        let base = model.p0[d_lo_min].max(1e-12);
+        return (base * ((d_lo_min as f64) * res / s_bp).powf(model.alpha_psf)).max(1e-12);
+    }
+    if d_f >= (max_d as f64) {
+        let base = model.p0[max_d].max(1e-12);
+        return (base * ((max_d as f64) * res / s_bp).powf(model.alpha_psf)).max(1e-12);
+    }
+    let d0 = (d_f.floor() as usize).clamp(d_lo_min, max_d);
+    let d1 = (d0 + 1).min(max_d);
+    let p0 = model.p0[d0].max(1e-12);
+    if d1 == d0 || (d_f - (d0 as f64)).abs() < 1e-12 {
+        return p0;
+    }
+    let p1 = model.p0[d1].max(1e-12);
+    let t = (d_f.ln() - (d0 as f64).ln()) / ((d1 as f64).ln() - (d0 as f64).ln());
+    (p0.ln() + t * (p1.ln() - p0.ln())).exp().max(1e-12)
+}
+
 /// Build the barrier-sheared, summit-normalized sparse PSF support for candidate anchor `(a, b)`.
 pub fn build_psf_support(
     a: usize,
@@ -102,8 +135,7 @@ pub fn build_psf_support(
     }
     let inv_peak = 1.0 / peak_raw;
 
-    let d_ref = ((cfg.s_ref_bp / (res.max(1) as f64)).round() as usize).clamp(1, model.max_dist_bins);
-    let p0_ref = model.p0[d_ref].max(1e-12);
+    let p0_ref = p0_at_bp(model, cfg.s_ref_bp);
     let ta = model.prefix_t[a];
     let tb = model.prefix_t[b];
 
@@ -490,5 +522,41 @@ mod tests {
         let adj = rouse_bridge_raw(50, 150, 51, 150, 1_000, 1.2, &cfg);
         let far = rouse_bridge_raw(50, 150, 55, 155, 1_000, 1.2, &cfg);
         assert!(peak > adj && adj > far && far > 0.0);
+    }
+
+    #[test]
+    fn p0_at_bp_matches_exact_power_law_across_resolutions() {
+        use crate::matrix::{BandMatrix, BinMask, ChromBundle};
+        use crate::model1d::{Model1DConfig, fit_model_1d};
+
+        let alpha = 1.2f64;
+        let rho0_at_5kb = 1.0e-5f64;
+        for &res in &[1_000u64, 2_000, 5_000, 10_000] {
+            let max_d = 20usize;
+            let n = 30usize;
+            let mat = BandMatrix::from_triplets("chrT".into(), (n as u64) * res, res, n, max_d, &[]);
+            let mask = BinMask::from_valid(vec![true; n], res);
+            let bundle = ChromBundle {
+                matrix: mat,
+                mask,
+                coarse_cis: None,
+            };
+            let mut m = fit_model_1d(&bundle, &Model1DConfig::default());
+            m.alpha_psf = alpha;
+            m.ignore_diags = 2;
+            let res_f = res as f64;
+            for (d, slot) in m.p0.iter_mut().enumerate().take(max_d + 1).skip(1) {
+                let s = (d as f64) * res_f;
+                // Expected counts per `res × res` bin for continuous contact density `rho0(s)`.
+                *slot = rho0_at_5kb * (5_000.0 / s).powf(alpha) * res_f * res_f;
+            }
+            let got = p0_at_bp(&m, 5_000.0);
+            let expected = rho0_at_5kb * res_f * res_f;
+            let rel_err = (got - expected).abs() / expected;
+            assert!(
+                rel_err < 1e-12,
+                "res={res}: got={got:e} expected={expected:e} rel_err={rel_err:e}"
+            );
+        }
     }
 }

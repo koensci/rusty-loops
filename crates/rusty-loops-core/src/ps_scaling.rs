@@ -33,13 +33,14 @@ impl Default for PsScalingConfig {
     }
 }
 
-/// Per-chromosome or genome-wide $P(s)$ log-derivative unanchored extrusion summary.
+/// Per-chromosome or genome-wide $P(s)$ log-derivative global extrusion summary.
 #[derive(Debug, Clone)]
 pub struct PsScalingSummary {
     pub chrom: String,
-    /// Mean unanchored extruded loop size $s_{\text{peak}}$ in bp (`0.0` if no extrusion shoulder detected).
-    pub unanchored_loop_size_bp: f64,
-    /// Short-scale log-derivative dip position $s_{\text{dip}}$ in bp (`0.0` if unresolvable).
+    /// Global cohesin-extruded loop/TAD scale $s_{\text{peak}}$ in bp from all cis contacts
+    /// (both anchored and unanchored loops; `0.0` if no extrusion shoulder detected).
+    pub global_loop_scale_bp: f64,
+    /// Short-scale log-derivative dip position $s_{\text{dip}}$ in bp (`0.0` if no interior dip in `[max(2*res, 2 kb), s_peak)`).
     pub dip_scale_bp: f64,
     /// Smoothed log-derivative slope $g(s_{\text{peak}}) = \mathrm{d}\ln P/\mathrm{d}\ln s$ at the peak.
     pub peak_slope: f64,
@@ -47,10 +48,10 @@ pub struct PsScalingSummary {
     pub dip_slope: f64,
     /// Two-sided extrusion shoulder prominence $\min(\text{prom}_{\text{left}}, \text{prom}_{\text{right}})$.
     pub shoulder_prominence: f64,
-    /// True iff a statistically clear interior extrusion hump (`prom_left >= 0.04 && prom_right >= 0.03`) is found.
+    /// True iff a statistically clear interior extrusion hump (`prom_left >= 0.12 && prom_right >= 0.12`) is found.
     pub extrusion_shoulder_detected: bool,
     /// Nominal linear loop density $\hat{\rho}_{\text{loop}} = 10^6 v_0^{\text{eff}} / s_{\text{dip}}^2$ (loops/Mb),
-    /// reported only when `extrusion_shoulder_detected` AND $s_{\text{dip}}$ is a strict interior minimum.
+    /// reported only when `extrusion_shoulder_detected` AND $s_{\text{dip}}$ is an interior minimum `>= 8 kb` (Hi-C regime).
     pub est_loop_density_per_mb: f64,
     /// Anchored extrusion stripe processivity $\lambda_{\text{bp}}$ from `Model1D` (`0.0` if no active stripes).
     pub anchored_lambda_bp: f64,
@@ -252,7 +253,9 @@ fn local_quad_deriv(us: &[f64], ys: &[f64], u0: f64, sigma_u: f64) -> Option<f64
 
     for (&u, &y) in us.iter().zip(ys.iter()) {
         let du = u - u0;
-        if du.abs() > 4.0 * sigma_u {
+        // `4.5 * sigma_u` (`0.99` at default `sigma_u = 0.22`) retains `d = 2, 3, 4, 5` (`n_eff = 4`)
+        // at `2 kb` on 1 kb Micro-C maps so `~3 kb` fiber dips are properly resolved as interior minima.
+        if du.abs() > 4.5 * sigma_u {
             continue;
         }
         let w = (-du * du * inv_2s2).exp();
@@ -309,7 +312,7 @@ pub fn analyze_ps_scaling(
     let z_1kb = compute_z_1kb(obs_sum, denom_sum, resolution, ignore_diags, alpha_psf);
     let empty = PsScalingSummary {
         chrom: chrom.to_string(),
-        unanchored_loop_size_bp: 0.0,
+        global_loop_scale_bp: 0.0,
         dip_scale_bp: 0.0,
         peak_slope: 0.0,
         dip_slope: 0.0,
@@ -323,7 +326,9 @@ pub fn analyze_ps_scaling(
 
     let res = resolution.max(1) as f64;
     let max_d = obs_sum.len().saturating_sub(1).min(denom_sum.len().saturating_sub(1));
-    let d_min = ((4_000.0 / res).ceil() as usize).max(ignore_diags.max(2));
+    // Lower `d_min` to `2 kb` so 1 kb Micro-C resolves its `~3 kb` fiber/capture dip cleanly
+    // while `prom_left` remains strictly restricted to `[10 kb, s_peak)` during shoulder detection.
+    let d_min = ((2_000.0 / res).ceil() as usize).max(ignore_diags.max(2));
     let d_max = ((5_000_000.0 / res).floor() as usize).min(max_d);
     if d_min + 6 >= d_max {
         return empty;
@@ -394,7 +399,6 @@ pub fn analyze_ps_scaling(
     let mut best_prom_two = -1.0f64;
     let mut best_prom_l = 0.0f64;
     let mut best_prom_r = 0.0f64;
-    let mut best_dip_idx = 0usize;
 
     for m in 1..(gs.len() - 1) {
         let s = ss[m];
@@ -405,20 +409,18 @@ pub fn analyze_ps_scaling(
         if gs[m] < gs[m - 1] || gs[m] <= gs[m + 1] {
             continue;
         }
-        // Left extrusion trough over `[10 kb .. s_peak)` (falling back to `[s_min .. s_peak)` if needed).
-        let mut dip_i = 0usize;
+        // Left extrusion trough strictly over `[10 kb .. s_peak)` (falling back to `[s_min .. s_peak)` if needed)
+        // so the `~3 kb` Micro-C fiber dip never inflates prominence on cohesin-depleted (`RAD21-AID`) maps.
         let mut min_l = f64::INFINITY;
         for (k, &gk) in gs.iter().enumerate().take(m) {
             if ss[k] >= trough_lo && gk < min_l {
                 min_l = gk;
-                dip_i = k;
             }
         }
         if !min_l.is_finite() {
-            for (k, &gk) in gs.iter().enumerate().take(m) {
+            for &gk in gs.iter().take(m) {
                 if gk < min_l {
                     min_l = gk;
-                    dip_i = k;
                 }
             }
         }
@@ -437,7 +439,6 @@ pub fn analyze_ps_scaling(
             best_prom_l = prom_l;
             best_prom_r = prom_r;
             best_idx = Some(m);
-            best_dip_idx = dip_i;
         }
     }
 
@@ -445,20 +446,33 @@ pub fn analyze_ps_scaling(
         return empty;
     };
 
-    let detected = best_prom_l >= 0.06 && best_prom_r >= 0.05;
+    // Two-sided prominence threshold `0.12 / 0.12` cleanly separates interphase extrusion shoulders
+    // (`~0.30–0.85`) from cohesin-depleted compartment fluctuations (`0.00–0.09`).
+    let detected = best_prom_l >= 0.12 && best_prom_r >= 0.12;
     let s_peak = ss[pm];
-    let s_dip = ss[best_dip_idx];
     let peak_slope = gs[pm];
+
+    // Separate full-range short-scale dip scan over `[s_min, s_peak)` so Micro-C reports its
+    // true `~3 kb` fiber/capture dip while keeping `[10 kb, s_peak)` prominence uncontaminated.
+    let mut best_dip_idx = 0usize;
+    let mut min_dip = f64::INFINITY;
+    for (k, &gk) in gs.iter().enumerate().take(pm) {
+        if gk < min_dip {
+            min_dip = gk;
+            best_dip_idx = k;
+        }
+    }
+    let s_dip = ss[best_dip_idx];
     let dip_slope = gs[best_dip_idx];
 
     // Report Polovnikov linear loop density ONLY when the shoulder is detected AND `s_dip`
-    // is a strict interior local minimum (`best_dip_idx > 0 && best_dip_idx + 1 < pm`),
-    // preventing boundary-clamped artifacts on coarse maps or fiber-dominated `< 10 kb` curves!
+    // is a strict interior local minimum in the Hi-C regime (`>= 8 kb`, where Polovnikov & Starkov's
+    // `s_dip ~ sqrt(T * v0_eff)` applies rather than the `~3 kb` Micro-C nucleosome-fiber dip).
     let dip_is_interior = best_dip_idx > 0
         && best_dip_idx + 1 < pm
         && gs[best_dip_idx] <= gs[best_dip_idx - 1]
         && gs[best_dip_idx] < gs[best_dip_idx + 1];
-    let est_density = if detected && dip_is_interior && s_dip > 1_000.0 {
+    let est_density = if detected && dip_is_interior && s_dip >= 8_000.0 {
         (1_000_000.0 * cfg.capture_len_bp) / (s_dip * s_dip)
     } else {
         0.0
@@ -466,7 +480,7 @@ pub fn analyze_ps_scaling(
 
     PsScalingSummary {
         chrom: chrom.to_string(),
-        unanchored_loop_size_bp: if detected { s_peak } else { 0.0 },
+        global_loop_scale_bp: if detected { s_peak } else { 0.0 },
         dip_scale_bp: if dip_is_interior { s_dip } else { 0.0 },
         peak_slope,
         dip_slope,
@@ -489,6 +503,7 @@ pub struct GenomePsPool {
     pooled_obs_norm: Vec<f64>,
     pooled_den: Vec<f64>,
     active_lambdas: Vec<f64>,
+    pooled_z_1kbs: Vec<f64>,
 }
 
 impl GenomePsPool {
@@ -500,6 +515,7 @@ impl GenomePsPool {
             pooled_obs_norm: Vec::new(),
             pooled_den: Vec::new(),
             active_lambdas: Vec::new(),
+            pooled_z_1kbs: Vec::new(),
         }
     }
 
@@ -517,8 +533,10 @@ impl GenomePsPool {
         }
         let max_d = obs_sum.len().saturating_sub(1).min(denom_sum.len().saturating_sub(1));
         let s_max_bp = (max_d as u64) * self.resolution.max(1);
-        // Only pool chromosomes spanning at least `s_max_bp` with valid `z_1kb` to prevent step jumps.
-        if summary.z_1kb > 1e-12 && chrom_len_bp >= s_max_bp && max_d > 0 {
+        // Only pool chromosomes spanning at least `max(s_max_bp, 2 Mb)` with valid `z_1kb`
+        // so short contigs/scaffolds (e.g. chrM) never introduce step jumps in the pooled curve.
+        if summary.z_1kb > 1e-12 && chrom_len_bp >= s_max_bp.max(2_000_000) && max_d > 0 {
+            self.pooled_z_1kbs.push(summary.z_1kb);
             if self.pooled_obs_norm.len() <= max_d {
                 self.pooled_obs_norm.resize(max_d + 1, 0.0);
                 self.pooled_den.resize(max_d + 1, 0.0);
@@ -578,7 +596,7 @@ impl GenomePsPool {
             0.0
         };
 
-        Some(analyze_ps_scaling(
+        let mut g = analyze_ps_scaling(
             "GENOME",
             &self.pooled_obs_norm,
             &self.pooled_den,
@@ -587,7 +605,22 @@ impl GenomePsPool {
             anchored_lam,
             alpha_g,
             cfg,
-        ))
+        );
+        // Report median per-chromosome `z_1kb` across pooled chromosomes (instead of the normalized ~1.0).
+        let mut zs = if !self.pooled_z_1kbs.is_empty() {
+            self.pooled_z_1kbs.clone()
+        } else {
+            self.rows
+                .iter()
+                .map(|r| r.z_1kb)
+                .filter(|&z| z > 1e-12)
+                .collect()
+        };
+        if !zs.is_empty() {
+            zs.sort_unstable_by(|a, b| a.total_cmp(b));
+            g.z_1kb = zs[zs.len() / 2];
+        }
+        Some(g)
     }
 }
 
@@ -599,7 +632,7 @@ pub fn write_scaling_tsv<W: Write>(
 ) -> io::Result<()> {
     writeln!(
         w,
-        "chrom\tunanchored_loop_size_bp\tdip_scale_bp\tpeak_slope\tdip_slope\t\
+        "chrom\tglobal_loop_scale_bp\tdip_scale_bp\tpeak_slope\tdip_slope\t\
          shoulder_prominence\textrusion_shoulder_detected\test_loop_density_per_mb\t\
          anchored_lambda_bp\talpha_psf\tz_1kb"
     )?;
@@ -608,7 +641,7 @@ pub fn write_scaling_tsv<W: Write>(
             w,
             "{}\t{:.0}\t{:.0}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.3}\t{:.0}\t{:.4}\t{:.6e}",
             r.chrom,
-            r.unanchored_loop_size_bp,
+            r.global_loop_scale_bp,
             r.dip_scale_bp,
             r.peak_slope,
             r.dip_slope,
@@ -716,9 +749,9 @@ mod tests {
             "expected extrusion shoulder detection on WT curve: {s_wt:?}"
         );
         assert!(
-            (s_wt.unanchored_loop_size_bp - 120_000.0).abs() / 120_000.0 < 0.20,
+            (s_wt.global_loop_scale_bp - 120_000.0).abs() / 120_000.0 < 0.20,
             "expected peak near 120 kb, got {:.0} bp",
-            s_wt.unanchored_loop_size_bp
+            s_wt.global_loop_scale_bp
         );
         assert!(
             s_wt.dip_scale_bp > 10_000.0 && s_wt.dip_scale_bp < 25_000.0,
@@ -729,6 +762,48 @@ mod tests {
             s_wt.est_loop_density_per_mb > 2.5 && s_wt.est_loop_density_per_mb < 15.0,
             "expected realistic loop density ~6/Mb, got {:.2}",
             s_wt.est_loop_density_per_mb
+        );
+
+        // 3. Micro-C 3.5 kb fiber dip reports `dip_scale_bp ~ 3.5 kb` while keeping
+        //    `est_loop_density_per_mb == 0.0` (outside the >= 8 kb Hi-C Polovnikov regime).
+        let mut obs_mc = vec![0.0; max_d + 1];
+        let mut ln_p_mc = 0.0f64;
+        for (d, slot) in obs_mc.iter_mut().enumerate().take(max_d + 1).skip(1) {
+            let s = (d as f64) * 1_000.0;
+            if d > 1 {
+                let s_prev = ((d - 1) as f64) * 1_000.0;
+                let s_mid = (s * s_prev).sqrt();
+                let du = (s / s_prev).ln();
+                let g = -1.25
+                    - 0.55 * (-(s_mid / 3_500.0).ln().powi(2) / (2.0 * 0.25 * 0.25)).exp()
+                    + 0.45 * (-(s_mid / 100_000.0).ln().powi(2) / (2.0 * 0.50 * 0.50)).exp();
+                ln_p_mc += g * du;
+            }
+            *slot = ln_p_mc.exp();
+        }
+        let s_mc = analyze_ps_scaling("chrMC", &obs_mc, &den_null, res, 2, 200_000.0, 1.15, &cfg);
+        assert!(s_mc.extrusion_shoulder_detected);
+        assert!(
+            s_mc.dip_scale_bp > 2_000.0 && s_mc.dip_scale_bp < 6_000.0,
+            "expected Micro-C fiber dip near 3.5 kb, got {:.0} bp",
+            s_mc.dip_scale_bp
+        );
+        assert_eq!(s_mc.est_loop_density_per_mb, 0.0);
+
+        // 4. GenomePsPool reports median per-chrom z_1kb (not ~1.0).
+        let mut pool = GenomePsPool::new(res, 2);
+        let mut s1 = s_wt.clone();
+        s1.chrom = "chr1".into();
+        let mut s2 = s_wt.clone();
+        s2.chrom = "chr2".into();
+        let expected_z = s1.z_1kb;
+        pool.push_chrom(s1, &obs_wt, &den_null, 5_000_000, true);
+        pool.push_chrom(s2, &obs_wt, &den_null, 5_000_000, true);
+        let gsum = pool.genome_summary(&cfg).expect("expected GENOME summary");
+        assert!(
+            (gsum.z_1kb - expected_z).abs() / expected_z.max(1e-12) < 1e-9,
+            "GENOME z_1kb should equal median chrom z_1kb ({expected_z:e}), got {:e}",
+            gsum.z_1kb
         );
     }
 }

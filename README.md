@@ -1,8 +1,8 @@
 # rusty-loops
 
-Pure-Rust, CPU-only, bit-deterministic biophysical deconvolution engine for ultra-high-resolution chromatin **loops, directional extrusion stripes, barrier impedances, cohesin processivity ($\lambda$), and enhancer–promoter microcompartments** (200 bp – 10 kb Micro-C, RCMC, and deep Hi-C).
+Pure-Rust, CPU-only, bit-deterministic biophysical deconvolution engine for ultra-high-resolution chromatin **loops, directional extrusion stripes, barrier impedances, cohesin processivity ($\lambda$), global $P(s)$ loop scale, and enhancer–promoter microcompartments** (200 bp – 10 kb Micro-C, RCMC, and deep Hi-C).
 
-See [PROPOSAL.md](PROPOSAL.md) (v3.2 baseline) and [PROPOSAL_V4.md](PROPOSAL_V4.md) (v4.0 audit-approved biophysical extensions) for the mathematical specifications and validation gates.
+See [PROPOSAL.md](PROPOSAL.md) (v3.2 baseline), [PROPOSAL_V4.md](PROPOSAL_V4.md) (v4.0/v4.1 biophysical extensions), and [PLAN_V4_1_REMEDIATION.md](PLAN_V4_1_REMEDIATION.md) (post-peer-review remediation log) for mathematical specifications and validation gates.
 
 ## Quick Start
 
@@ -10,7 +10,8 @@ See [PROPOSAL.md](PROPOSAL.md) (v3.2 baseline) and [PROPOSAL_V4.md](PROPOSAL_V4.
 cargo build --release
 
 # Deconvolve 1–2 kb Micro-C / RCMC into loops (with abs_loop_prob & direct_fraction),
-# barriers, directional stripes, P(s) log-derivative scaling, and quarantined SV blocks
+# streamed barriers & directional stripes, P(s) log-derivative scaling, and quarantined SV blocks
+# (`-o -` writes BEDPE cleanly to stdout with logs on stderr)
 ./target/release/rusty-loops sample.mcool::resolutions/1000 \
   -o loops.bedpe \
   --barriers-out barriers.bed \
@@ -19,7 +20,7 @@ cargo build --release
   --sv-out sv_blocks.bedpe \
   --max-dist 2000000 -t 8 -v
 
-# Run unit tests & property tests (Prony adjoint, fBm hub inversion, P(s) scaling, Z_1kb)
+# Run unit & property tests (27 tests: Prony adjoint, fBm hubs, P(s) scaling, Z_1kb, I/O, determinism)
 cargo test --workspace
 
 # Run the pure-Rust decorrelated 3D off-lattice Langevin bead-spring polymer benchmark
@@ -30,81 +31,83 @@ cargo run --release --example polymer3d_bench
 - `crates/rusty-loops-core`:
   - `dd`: 106-bit compensated double-double arithmetic (`Dd`) for zero-cancellation Prony adjoints.
   - `matrix`: Compact `f32` upper-triangular banded CSR (`BandMatrix`), complete-diagonal integer-factor coarsening (`1 kb → 5 kb`), and whole-chromosome `200 kb` cis O/E compartment eigenvector (auto-disabled on `< 10 Mb` single-locus captures).
-  - `io`: Pure-Rust streaming HDF5 `.mcool`/`.cool` reader (`hdf5-pure`) and `.pairs`/`.pairs.gz` reader with single-pass `200 kb` coarse cis accumulation.
+  - `io`: Pure-Rust streaming HDF5 `.mcool`/`.cool` reader (`hdf5-pure`, plus optional `hdf5-c` feature) and `.pairs`/`.pairs.gz` reader with single-pass `200 kb` coarse cis accumulation and capture-safe symmetric log-MAD low-coverage/repeat masking (`mask_unbalanced_bins`, with all-NaN weight fallback).
   - `prony`: Householder-QR Prony distal normalizer (`P = 6` Taylor channels, `< 5e-5` rel. error) and exact two-pass `Dd` windowed barrier adjoint $\partial\mathcal{L}_{\text{distal}}/\partial\tau_{k+1/2}$ (`< 1e-11` vs. brute force).
   - `model1d`: `5 kb → fine` multigrid 1D field solver using sliced $O(N + W_{\max})$ deterministic slabs, `B_bg`-conditioned $P_0(s)$, post-Sinkhorn unconditioned $P_{\text{emp}}(s)$, TAD-immune adjacent-diagonal NB overdispersion $\phi(s)$, L1 proximal barriers $(\tau^{\leftarrow}, \tau^{\rightarrow})$ with `±5 kb` stripe-launch & flank-asymmetry polarity, symmetric intra-TAD continuous-shaft directional extrusion stripes $(\gamma^{\rightarrow}, \gamma^{\leftarrow})$ with finite-width Gaussian-capped transverse shoulder learning (`gamma_*_eff`) and corner-trimmed pure-exponential processivity $\lambda$, and damped NB-Sinkhorn visibility.
-  - `psf` & `deconvolve`: Excluded-volume Rouse Brownian-bridge PSF, Butler lattice-corrected Lugannani–Rice NB-sum saddlepoint (with NB score weights & positive-tail guard), TAD-immune Genomic-Control PSF spatial-correlation calibration (`tau_spatial`), unconditional geometric resolution-invariant $M_{\text{eff}}$ with genome-wide BH-FDR, post-1D-barrier `50 kb` SV quarantine, lazy dirty-tracked parallel connected-component OMP with `±1`-bin snapping, summit-implied pre-LRT 1-bin spike excision, per-tether 8-octant + 4-axis symmetric ridge pedestal `alpha_loc`, true profile leave-one-out LRT, scale-free summit-disjoint mechanistic extrusion attribution ($\pi_{\text{ext}} \in [0, 1]$), and AbLE-calibrated absolute single-cell looping probability (`abs_loop_prob`, `--able-k`).
-  - `hub_network`: Per-hub fractional Brownian motion (fBm) Gaussian polymer network inversion (PHi-C / HIPPS-DIMES / HLM bridge) via rank-1 shifted Cholesky, 2-stage relaxed-Lasso convex maximum-entropy direct springs $k_{uv} \ge 0$, and Sherman–Morrison leave-one-spring-out `direct_fraction` separating direct physical tethers from transitive polymer-mediated bystander triangles genome-wide.
-  - `ps_scaling`: Analytical $P(s)$ log-derivative unanchored loop extrusion summary (Polovnikov et al. *PRX* 2023; Gassler et al. 2017) with denominator-weighted log-bins, Gaussian local-quadratic smoothing, two-sided interior hump detection (`--scaling-out`), analytic tail-bridged 1-kb cis normalizer `Z_1kb`, and streaming `Z_1kb`-normalized genome-wide pooling.
-- `crates/rusty-loops-cli`: Thin `clap` CLI streaming one chromosome at a time with validated flags (`--scaling-out`, `--able-k`, `--capture-len-bp`, `--barriers-out`, `--stripes-out`, `--sv-out`) and flushed BED/BEDPE/TSV writers.
+  - `psf` & `deconvolve`: Excluded-volume Rouse Brownian-bridge PSF anchored at exact log-log interpolated `P0(5 kb)`, Butler lattice-corrected Lugannani–Rice NB-sum saddlepoint (with NB score weights & positive-tail guard), TAD-immune Genomic-Control PSF spatial-correlation calibration (`tau_spatial`), unconditional geometric resolution-invariant $M_{\text{eff}}$ with genome-wide BH-FDR, post-1D-barrier `50 kb` SV quarantine, lazy dirty-tracked parallel connected-component OMP with `±1`-bin snapping, resolution-aware 1-bin spike excision, per-tether 8-octant (neighbor-subtracted) + 4-axis symmetric ridge pedestal `alpha_loc`, true profile leave-one-out LRT, zero-subsampling compartment-corrected NB-SE summit-disjoint extrusion-context score ($\pi_{\text{ext}} \in [0, 1]$), and fixed physical-radius (`R_able = 5 kb`) un-pedestaled AbLE looping probability (`abs_loop_prob`, `--able-k`).
+  - `hub_network`: Per-hub fractional Brownian motion (fBm) Gaussian polymer network inversion (PHi-C / HIPPS-DIMES / HLM bridge) via rank-1 shifted Cholesky, 2-stage relaxed-Lasso convex maximum-entropy direct springs $k_{uv} \ge 0$, true 2-hop BFS ego-subgraphs for `K > 48`, exact summit queries, uncalled-pair count/Z guard (`obs >= 4, z >= 3.0, r_obs >= 1.5`), Sherman–Morrison leave-one-spring-out `direct_fraction`, and lightweight `ChromHubCache` post-global-BH-FDR re-annotation.
+  - `ps_scaling`: Analytical $P(s)$ log-derivative global extrusion summary (`--scaling-out`, `global_loop_scale_bp`, two-sided `[10 kb, s_peak)` prominence `>= 0.12 / 0.12`, full `[max(2*res, 2 kb), s_peak)` short-scale dip scan with Hi-C-regime `>= 8 kb` loop-density gating), analytic tail-bridged 1-kb cis normalizer `Z_1kb`, and streaming `Z_1kb`-normalized genome-wide pooling (`GENOME` row reports median per-chrom `z_1kb`).
+- `crates/rusty-loops-cli`: Thin `clap` CLI streaming one chromosome at a time (including per-chromosome streamed `--barriers-out` and `--stripes-out`), `-o -` stdout support with `stderr` tracing, and validated parameters (`--fdr`, `--z-init`, `--min-summit-fold`, `--barrier-l1-z`, `--stripe-l1-z`, `--lp-bp`, `--able-k`, `--capture-len-bp`).
 
-## Verified Benchmarks (Apple Silicon, `-t 8`)
+## Verified Benchmarks (v4.1, Apple Silicon, `-t 8`)
 
-### 1. Gate 4 — Whole-Genome Acute RAD21-AID & WAPL-AID Micro-C (Hsieh et al. *Nat. Genet.* 2022 `GSE178982`, `chr1–chr19`)
+All `GSE178982` comparisons below are **strictly depth-matched** via exact binomial pixel thinning (`RAD21-AID` thinned to `RAD21-UT` cis contact count at `p_keep = 0.330` at 2 kb / `0.337` at 5 kb; `WAPL-AID` thinned to `WAPL-UT` at `p_keep = 0.430` / `0.424`) with identical `--max-dist` across callers. All strata and unfavorable metrics are reported transparently.
 
-**A. Causal Cohesin-Dependence Attribution (`RAD21-UT → RAD21-AID`, WT-only $\pi_{\text{ext}}$, zero ChIP/degron input):**
-- **Runtime:** `37 s` (`RAD21-UT`, `chr1–chr19`, `5 kb` + `2 kb`), `61 s` (`RAD21-AID`, `14 GB` `.mcool`, `5 kb` + `2 kb`).
-- **1D extrusion stripes (`5 kb`):** collapse **`-69%`** (`1,821 → 571`) despite ~3× deeper sequencing in `RAD21-AID`.
-- **Reproducible cohesin-independent loops (`2 kb`, WT → RAD21-AID persistent):** `rusty-loops` recovers **`1,909`** vs `543` for `rusty-hiccups` (**`3.5×` more**; **`622` vs `153` = `4.1×` more** under `100 kb`, while recovering `76.6%` of `rusty-hiccups`'s `RAD21-AID` calls).
-- **Overall separation by WT-only $\pi_{\text{ext}}$ (`5 kb`, $N_{\text{WT}} = 5{,}948$):**
-  - Predicted regulatory / cohesin-independent ($\pi_{\text{ext}} < 0.15$, $n = 2{,}237$): median `log2FC(AID/UT) = -0.62`, only **`36.9%`** lose $> 2\times$ contacts (**`63.1%` persist**).
-  - Predicted structural / cohesin-extrusion ($\pi_{\text{ext}} \ge 0.50$, $n = 1{,}706$): median `log2FC(AID/UT) = -2.51` (`5.7×` collapse), **`90.9%`** lose $> 2\times$ contacts.
+### 1. Gate 4 & Gate 5c — Depth-Matched Acute RAD21-AID & WAPL-AID Micro-C (Hsieh et al. *Nat. Genet.* 2022 `GSE178982`, `chr1–chr19`)
 
-| Resolution & Distance Stratum | $n$ (lost) | AUROC ($\pi_{\text{ext}}$) | Baseline (`dist + lrt`) | `+pi_ext` ($\Delta$AUROC) | Partial Spearman $\rho$ (ctrl `dist`, `lrt`) | Median `log2FC` ($\pi_{\text{ext}} < 0.15$ vs $\ge 0.50$) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`5 kb` ALL** | `5,948` (`4,170`) | **`0.838`** | `0.645` | **`0.844` (`+0.200`)** | **`-0.566`** ($p < 10^{-300}$) | **`-0.62` vs `-2.51`** |
-| `5 kb` `25–75 kb` | `1,260` (`881`) | **`0.764`** | `0.761` | `0.791` (`+0.030`) | `-0.298` ($p = 2.9 \times 10^{-27}$) | `-1.08` vs `-1.91` |
-| `5 kb` `75–200 kb` | `2,239` (`2,040`) | **`0.793`** | `0.628` | **`0.810` (`+0.183`)** | `-0.309` ($p = 7.0 \times 10^{-51}$) | `-1.60` vs `-2.51` |
-| `5 kb` `200–500 kb` | `1,285` (`1,059`) | **`0.749`** | `0.757` | **`0.829` (`+0.072`)** | `-0.278` ($p = 3.1 \times 10^{-24}$) | `-1.05` vs `-2.72` |
-| `5 kb` `500 kb–2 Mb` | `843` (`351`) | **`0.706`** | `0.783` | `0.811` (`+0.028`) | `-0.306` ($p = 8.7 \times 10^{-20}$) | `-0.54` vs `-1.88` |
-| **`2 kb` ALL** | `7,055` (`5,210`) | **`0.804`** | `0.709` | **`0.840` (`+0.131`)** | **`-0.485`** ($p < 10^{-300}$) | **`-1.07` vs `-2.73`** |
-| **`2 kb` `25–75 kb`** | `801` (`657`) | **`0.814`** | `0.680` | **`0.829` (`+0.148`)** | **`-0.459`** ($p = 5.1 \times 10^{-43}$) | **`-0.98` vs `-2.37`** |
-| **`2 kb` `75–200 kb`** | `1,934` (`1,712`) | **`0.770`** | `0.677` | **`0.804` (`+0.126`)** | `-0.263` ($p = 5.2 \times 10^{-32}$) | `-2.35` vs `-2.89` |
-| `2 kb` `200–500 kb` | `1,953` (`1,703`) | **`0.752`** | `0.771` | **`0.839` (`+0.068`)** | `-0.205` ($p = 5.8 \times 10^{-20}$) | `-2.53` vs `-2.81` |
+**A. Depth-Matched Cohesin Loss & Persistent Loops (`RAD21-UT` vs depth-matched `RAD21-AID`):**
+- **Wall time (`chr1–chr19`, `-t 8`):** `31.6 s` (`RAD21-UT` 2 kb), `28.1 s` (`RAD21-AID` 2 kb), `16.6 s` (`RAD21-UT` 5 kb), `16.0 s` (`RAD21-AID` 5 kb).
+- **1D extrusion stripes (depth-matched):** collapse **`-88.6%`** at `2 kb` (`88 → 10`) and **`-97.3%`** at `5 kb` (`1,769 → 47`).
+- **Cohesin-independent persistent loops (depth-matched, UT loops still called in `RAD21-AID`):**
+  - `2 kb`: `rusty-loops` **`1,499 / 10,753` (`13.9%`)** vs `rusty-hiccups` `381 / 3,981` (`9.6%`) — **`3.9×` more persistent loops** at identical sequencing depth.
+  - `5 kb`: `rusty-loops` **`1,385 / 7,496` (`18.5%`)** vs `rusty-hiccups` `403 / 7,612` (`5.3%`) — **`3.4×` more persistent loops** at identical sequencing depth.
+- **WT-only $\pi_{\text{ext}}$ predicting cohesin loss (5-fold CV logistic regression, ALL distance strata):**
 
-**B. Acute WAPL-AID Cohesin Processivity Shift (`WAPL-UT → WAPL-AID`, `chr1–chr19`):**
-- **`2 kb`:** fitted $\lambda_{\text{bp}}$ shifts **`329 → 492 kb` (`1.50×`, median `350 → 500 kb`, `12` chroms up / `6` tied / `1` down, Wilcoxon $p = 1.25 \times 10^{-3}$)**; stripes surge **`6.9×`** (`203 → 1,395`); `> 500 kb` loops surge **`5.5×`** (`1,930 → 10,629`, median span `228 → 470 kb`).
-- **`5 kb`:** fitted $\lambda_{\text{bp}}$ shifts **`334 → 374 kb` (`6` up / `13` tied / `0` down, Wilcoxon $p = 0.0122$)**; stripes surge **`2.6×`** (`2,051 → 5,349`); `> 500 kb` loops surge **`3.7×`** (`1,156 → 4,284`, median span `150 → 255 kb`).
+| Resolution & Distance Stratum | $n$ (lost / persisted) | AUROC ($\pi_{\text{ext}}$ alone) | Baseline CV (`dist + lrt`) | `+pi_ext` CV ($\Delta$AUROC) |
+|---|---:|---:|---:|---:|
+| **`2 kb` ALL** | `10,753` (`9,254` / `1,499`) | `0.713` | `0.718` | **`0.790` (`+0.071`)** |
+| `2 kb` `< 100 kb` | `2,709` (`2,272` / `437`) | `0.738` | `0.749` | **`0.805` (`+0.056`)** |
+| `2 kb` `100–500 kb` | `5,603` (`5,116` / `487`) | `0.673` | `0.714` | **`0.761` (`+0.047`)** |
+| `2 kb` `500 kb–2 Mb` | `2,441` (`1,866` / `575`) | `0.655` | `0.793` | `0.800` (`+0.008`) |
+| **`5 kb` ALL** | `7,496` (`6,111` / `1,385`) | `0.736` | `0.690` | **`0.803` (`+0.113`)** |
+| `5 kb` `< 100 kb` | `2,644` (`2,114` / `530`) | `0.704` | `0.793` | `0.800` (`+0.007`) |
+| `5 kb` `100–500 kb` | `3,515` (`3,158` / `357`) | `0.724` | `0.743` | **`0.811` (`+0.068`)** |
+| `5 kb` `500 kb–2 Mb` | `1,048` (`679` / `369`) | `0.667` | `0.773` | **`0.804` (`+0.031`)** |
+| `5 kb` `2–5 Mb` | `289` (`160` / `129`) | `0.470` | `0.847` | `0.845` (`-0.002`) |
 
-**C. Gate 5c — Whole-Genome Unanchored $P(s)$ Log-Derivative (`--scaling-out`, `chr1–chr19`):**
-- **`RAD21-UT` & `WAPL-UT`:** detect canonical interphase extrusion shoulder on **`19/19` chromosomes**, with identical GENOME `unanchored_loop_size_bp = 98 kb` (`2 kb`) / `97 kb` (`5 kb`), prominence `0.473–0.477` (`5 kb`, `[10 kb..s_peak]` trough), and AbLE median `abs_loop_prob = 3.88%–4.27%` (`2 kb`, matching published live-imaging mESC `4–7%`).
-- **`RAD21-AID` (cohesin depletion):** GENOME `extrusion_shoulder_detected = false`, prominence collapses **`-99.4%`** (`0.482 → 0.003` median across 19 chroms, GENOME `0.000`).
-- **`WAPL-AID` (WAPL depletion):** `unanchored_loop_size_bp` shifts upward on **`19/19` chromosomes** at both `2 kb` (`98 → 119 kb`, Wilcoxon **$p = 1.91 \times 10^{-6}$**) and `5 kb` (`97 → 127 kb`, **$p = 1.91 \times 10^{-6}$**).
+**B. Depth-Matched WAPL-AID Shift & Global $P(s)$ Log-Derivative (`--scaling-out`, `chr1–chr19`):**
+- **`RAD21-UT` & `WAPL-UT`:** detect canonical interphase extrusion shoulder on **`19/19` chromosomes** (`GENOME` `global_loop_scale_bp = 98.0 kb` at 2 kb / `95.0 kb` at 5 kb; prominence `0.514–0.650`; `GENOME z_1kb = 130.0` at 2 kb vs `123.5` at 5 kb — `5.0%` cross-resolution agreement).
+- **`RAD21-AID` (depth-matched):** `GENOME` `extrusion_shoulder_detected = false` (`prominence = 0.000`) at both `2 kb` and `5 kb` (per-chromosome false detections: `2/19` at 2 kb, `4/19` at 5 kb).
+- **`WAPL-AID` (depth-matched):** `global_loop_scale_bp` shifts upward on **`19/19` chromosomes** at both `2 kb` (`98.0 → 119.0 kb`, paired Wilcoxon **$p = 3.81 \times 10^{-6}$**) and `5 kb` (`95.0 → 127.5 kb`, **$p = 3.81 \times 10^{-6}$**); anchored stripe $\lambda$ shifts significantly upward (`350 → 500 kb` median at 2 kb, $p = 5.90 \times 10^{-4}$; paired $p = 4.96 \times 10^{-3}$ at 5 kb); total loops increase `11,230 → 16,090` (`2 kb`) / `8,103 → 8,626` (`5 kb`).
+- **Cross-resolution `abs_loop_prob` invariance (`RAD21-UT`, `n = 5,467` matched loops):** median ratio **`5 kb / 2 kb = 1.268×`** (down from `5.7×` in v4.0).
 
 ### 2. Orthogonal Multi-Platform Ground Truth — 4DN HFFc6 (`4DNFI32J1C6W`, `chr2 + chr17`, `HFF_MicroC.mcool`)
-Evaluated against the 4D Nucleome flagship HFFc6 loop catalog (integrating **CTCF ChIA-PET, RNAPII ChIA-PET, H3K4me3 PLAC-Seq**, Hi-C, and Micro-C on hg38; `±10 kb` at `1 kb`, `±15 kb` at `10 kb`):
+Evaluated against the 4D Nucleome flagship HFFc6 catalog (`18,656` loops on `chr2+chr17` across CTCF ChIA-PET, RNAPII ChIA-PET, H3K4me3 PLAC-Seq, Hi-C, and Micro-C; `±10 kb` tolerance at `1 kb`, `26.65 s` wall time at `-t 8`, bit-identical `-t 1` vs `-t 8` across `.bedpe`, `_bar.bed`, `_str.bed`, `_scaling.tsv`):
 
-| HFFc6 Ground Truth (`chr2+chr17`) | `rusty-loops` ALL | `rusty-hiccups` ALL | Matched-K `rusty-loops` | Matched-K `rusty-hiccups` |
+| HFFc6 `1 kb` Ground Truth (`chr2+chr17`) | `rusty-loops` ALL (`n=14,694`) | `rusty-hiccups` ALL (`n=2,981`) | Matched-K `rusty-loops` (`top 2,981`) | Matched-K `rusty-hiccups` (`top 2,981`) |
 |---|---:|---:|---:|---:|
-| **`1 kb` — 4DN Multi-Platform ($\ge 2$ assays, $N=8{,}154$)** | `n=8,485` P=`58.1%` R=`59.1%` **F1=`0.586`** | `n=2,981` P=`74.7%` R=`32.3%` F1=`0.451` | `top 2,981` **P=`80.8%` R=`34.1%` F1=`0.479`** | `top 2,981` P=`74.7%` R=`32.3%` F1=`0.451` |
-| **`1 kb` — Orthogonal CTCF ChIA-PET ($N=3{,}129$)** | P=`28.0%` **R=`72.6%`** F1=`0.404` | P=`44.8%` R=`51.7%` F1=`0.480` | `top 2,981` **P=`50.1%` R=`56.3%` F1=`0.530`** | `top 2,981` P=`44.8%` R=`51.7%` F1=`0.480` |
-| **`1 kb` — Any Orthogonal Antibody (ChIA-PET / PLAC, $N=12{,}527$)** | P=`50.1%` **R=`34.8%` F1=`0.411`** | P=`71.8%` R=`21.5%` F1=`0.331` | `top 2,981` P=`67.9%` R=`19.7%` F1=`0.305` | `top 2,981` **P=`71.8%` R=`21.5%` F1=`0.331`** |
-| **`10 kb` — 4DN Multi-Platform ($\ge 2$ assays, $N=8{,}154$)** | `n=1,097` P=`81.2%` R=`16.5%` F1=`0.274` | `n=2,961` P=`82.7%` R=`37.1%` **F1=`0.512`** | `top 1,097` P=`81.2%` R=`16.5%` F1=`0.274` | `top 1,097` **P=`98.5%` R=`18.8%` F1=`0.315`** |
+| **4DN Multi-Platform ($\ge 2$ assays, $N=8{,}200$)** | P=`54.3%` R=`69.2%` **F1=`0.608`** | P=`74.7%` R=`32.1%` F1=`0.449` | **P=`83.1%` R=`33.0%` F1=`0.473`** | P=`74.7%` R=`32.1%` F1=`0.449` |
+| **Orthogonal CTCF ChIA-PET ($N=3{,}248$)** | P=`27.1%` **R=`74.4%`** F1=`0.398` | P=`44.8%` R=`49.8%` F1=`0.472` | **P=`53.9%` R=`54.2%` F1=`0.541`** | P=`44.8%` R=`49.8%` F1=`0.472` |
+| **Any Orthogonal Antibody (ChIA-PET / PLAC, $N=13{,}158$)** | P=`48.2%` **R=`39.9%` F1=`0.436`** | P=`71.8%` R=`20.5%` F1=`0.319` | P=`71.0%` R=`18.5%` F1=`0.293` | **P=`71.8%` R=`20.5%` F1=`0.319`** |
 
-- **Blind ENCODE CTCF (`chr2`, `ENCSR163ULN` + JASPAR `MA0139.1`):**
-  - `10 kb` (`V4_BIT_IDENTICAL=OK` across `-t 1` vs `-t 8` for both `.bedpe` and `_scaling.tsv`): `n = 759`, `87.6%` both-CTCF, **`92.1%` convergent (`0.0%` divergent)**.
-  - `1 kb`: `n = 6,212` (`60.2%` both-CTCF; top-1000 **`91.9%` both-CTCF, `87.8%` convergent, `0.6%` divergent**); **`150` directional stripes** (`92.0%` CTCF, **`94.6%` (`87/92`) strand concordance**, $\lambda = 500\text{ kb}$); polarized barriers **`73.7%`** ($p = 1.6 \times 10^{-15}$).
-- **v4.0 Biophysical Metrics on HFFc6 (`chr2 + chr17`):**
-  - **Per-hub fBm `direct_fraction` (`1 kb`):** Direct hub tethers (`direct_frac >= 0.5`, $n = 2{,}721$) validate against strictly orthogonal antibody ground truth (CTCF/RNAPII ChIA-PET + H3K4me3 PLAC-Seq) at **`63.0%`** vs **`43.2%`** for bystander candidates (`direct_frac < 0.1`, $n = 3{,}735$) — a **`+19.8%`** orthogonal precision separation.
-  - **AbLE `abs_loop_prob` (`1 kb`):** Top-1000 LRT loops median **`4.85%` (IQR `3.55%–6.71%`)**, matching AbLE's live-imaging range (`4–7%`); `Z_1kb` matches within `10%` across `1 kb` vs `10 kb`.
-  - **$P(s)$ log-derivative:** GENOME `unanchored_loop_size_bp = 89.5 kb` (`1 kb`) vs `90.0 kb` (`10 kb`) — **`0.6%` cross-resolution agreement** (`chr2`: `108.5 kb` vs `110.0 kb`; `chr17`: `81.5 kb` vs `80.0 kb`).
+- **LRT-controlled `hub_network` evaluation (`hub_size >= 3`, `n = 13,893 / 14,694`, 5-fold CV logistic regression):**
+  - `CTCF ChIA-PET`: `CV(LRT) = 0.6859` → `CV(LRT + direct_fraction) = 0.6977` (**`+0.0119`**) → `CV(LRT + df + k) = 0.7029` (**`+0.0170`**); precision `26.0%` (`df < 0.25`) vs `36.2%` (`df > 0.75`).
+  - `Any Orthogonal Antibody`: `CV(LRT) = 0.6431` → `CV(LRT + direct_fraction) = 0.6438` (`+0.0007`) → `CV(LRT + df + k) = 0.6521` (`+0.0090`); precision `45.3%` (`df < 0.25`) vs `58.3%` (`df > 0.75`).
+- **AbLE `abs_loop_prob` across `10×` resolution (`1 kb` vs `10 kb`):** overall median `2.24%` (`1 kb`) vs `3.23%` (`10 kb`, `1.44×`); matched 10 kb bin ratio `2.478×` (`n = 4,014`, down from `8.09×` in v4.0, reflecting multiple `1 kb` hub peaks merging into a single `10 kb × 10 kb` pixel). By distance at `1 kb`: `4.12%` (`10–50 kb`), `3.00%` (`50–200 kb`), `1.53%` (`200 kb–1 Mb`), `0.56%` (`1–2 Mb`).
+- **At `10 kb` (`chr2+chr17`):** `rusty-hiccups` clearly outperforms `rusty-loops` (`4DN Multi >= 2` `F1 = 0.512` vs `0.274`, v4.0 benchmark).
+- **Blind ENCODE CTCF (`chr2`, `ENCSR163ULN` + JASPAR `MA0139.1`):** `1 kb` directional stripes achieve `92.0%` CTCF occupancy and **`94.6%` (`87/92`) strand concordance**; top-1000 loops `91.9%` both-CTCF, `87.8%` convergent (`0.6%` divergent).
 
-### 3. Curated RCMC Microcompartments (Goel et al. 2023 `GSE207225`, `1,091` curated loops on `chr5`+`chr8`, ±3 kb)
-- **Bio-replicate stability (`WT_BR1` vs `WT_BR2`, `1 kb`):** matched `rel_occupancy` Pearson **`r = 0.9684`**; `1 kb → 500 bp` retention **`73.0%`**.
-- **Train (*Klf1* `chr8`) vs. Strict Holdout (*Ppm1g* `chr5`):**
-  - `1 kb ALL`: `n = 228`, `P = 79.8%`, `R = 23.2%`, `F1 = 0.359` (`< 50 kb`: **`F1 = 0.416`** vs `rusty-hiccups` `0.280`); holdout `chr5` ALL `n = 113`, `P = 78.8%`, `R = 38.6%`, `F1 = 0.518` (top-84 `P = 86.9%`; `< 50 kb` **`F1 = 0.533`** vs `0.497`).
-  - `500 bp ALL`: `n = 376`, `P = 73.7%`, `R = 32.9%`, `F1 = 0.455`; holdout `chr5` ALL `n = 147`, `P = 74.8%`, **`R = 46.2%`**, **`F1 = 0.571`** vs `rusty-hiccups` `F1 = 0.472` (`< 50 kb` `R = 72.5%`, `F1 = 0.659`).
-  - Direct `DMSO/IAA` inspection of non-curated `1 kb` calls confirms ~30–40% are genuine RAD21-sensitive cohesin structural loops (`log2FC = -1.7 to -1.9`) excluded from Goel's microcompartment-only list.
+### 3. Curated RCMC Microcompartments (Goel et al. 2023 `GSE207225`, `WT_BR1`, `chr5 + chr8`, `1 kb`)
+- **`6.33 s` wall time:** `359` calls vs `1,091` curated microcompartment loops (`±5 kb`): **`P = 62.4%, R = 33.2%, F1 = 0.433`** (note that ~30–40% of non-curated calls are RAD21-sensitive cohesin loops excluded from Goel's microcompartment-only list).
+- **AbLE `abs_loop_prob`:** median **`0.60%`** (IQR `0.27%–1.50%`), reflecting RCMC's extreme local sequencing depth detecting sub-1% transient E–P microcompartments.
 
 ### 4. Decorrelated 3D Off-Lattice Langevin Polymer (`examples/polymer3d_bench.rs`, `1,600` Independent Cells/Condition)
-- **Pure-null control:** **`0` loops** across `m_eff = 29,326` cells (**`empirical FPR = 0.0000`**), `0` stripes.
-- **WT (3 CTCF TADs + 6 sticky E–P pairs incl. `5 kb` spacing + 3 unphysical 1-bin spikes):** **`100%` recall** (`3/3` CTCF, `6/6` E–P), **`6/6` exact-bin stripes** (`0` in IAA), **`0/3` spikes called (`3/3` excised)**, `17` total calls (`9` TP, `8` FP, **`F1 = 0.692`**), **WT $\lambda = 250\text{ kb}$ → WAPL $\lambda = 750\text{ kb}$** (`3.00×` vs `2.80×` simulated truth), **`pi_ext`: CTCF `0.88` (`0.77–0.95`) vs E–P `0.15` (`0.00–0.30`)** (`AUROC = 1.000`).
-- **Gate 5a (Pure-Bystander Triangle vs. Direct E–P Clique):** On `(290, 325) + (325, 360)` with zero direct `(290, 360)` force, direct legs obtain **`direct_fraction = 1.000`** (`k = 1.50 / 1.43`) while the pure bystander `(290, 360)` obtains **`direct_fraction = 0.000` (`k = 0.0000`)**; mean 4-anchor direct E–P clique `direct_fraction = 0.499`.
-- **Gate 5b (AbLE Calibration & 5× Depth Invariance):** Pearson **`r = 0.9019`** between `abs_loop_prob` and exact single-cell 3D contact fraction $p_{\text{true}}$; `5×` depth drop (`p_capture = 0.35 → 0.07`) yields median ratio **`1.034`** (`3.4%` drift).
+Includes Fudenberg-2016 steric extruder–extruder blocking, 18 extruders on 600 kb, tight `< >` divergent TAD boundaries (`220/224`, `390/394`, cross-boundary/intra-TAD contact ratio `0.267×`), and `500` Langevin sweeps per cell:
+- **Pure-null control:** `1` loop across `m_eff = 29,326` (**`empirical FPR = 0.0000`**), `0` stripes.
+- **1D barriers & stripes:** **`6/6` CTCF barriers detected** (`fwd = 3/3`, `rev = 3/3`, polarity `5/6`), `9` directional stripes at the exact CTCF anchors (`0` in IAA).
+- **2D loops & attribution:** **`100%` recall** (`3/3` CTCF, `6/6` E–P incl. `5 kb` spacing), **`0/3` spikes called**, **`pi_ext`: CTCF `0.98` (`0.95–1.00`) vs E–P `0.13` (`0.00–0.44`)**, **IAA persistence: `0/3` CTCF vs `6/6` E–P**. WT total calls = `20` (`9` TP, `11` FP -> `P = 45.0%, F1 = 0.621`; `10/11` FPs sit along the intense 18-extruder stripes where finite-TAD pileups deviate from a 1D exponential stripe).
+- **Gate 5a (Asynchronous Bystander Triangle `p_active = 0.35` & `35 kb` Direct Clique):**
+  - Asynchronous bystander triangle `(290, 325) + (325, 360)` with zero `(290, 360)` attraction: direct legs **`direct_fraction = 1.000 / 1.000`** (`k = 1.56 / 1.49`), pure bystander **`0.000` (`k = 0.000`)**.
+  - Well-separated `35 kb` 3-way direct clique `(430, 465, 500)`: **`0.816 / 0.830 / 0.464`** (mean **`0.703`**, all `k > 0`).
+  - Ultra-tight `5 kb`-spaced 4-anchor E–P clique `(110, 145, 150, 175)`: mean `direct_fraction = 0.346` (illustrating the equilibrium Gaussian model's expected colinearity when anchors sit `5 kb` apart).
+- **Gate 5b (AbLE `5×` Depth Invariance & Calibration):** `5×` depth drop median ratio **`1.097`** (`< 10%` drift); `abs_loop_prob / p_true` stays uniform at `0.24–0.27×` across all five `25–65 kb` E–P loops and `0.50–0.70×` across `140–166 kb` CTCF loops (overall Pearson `r = 0.702`, `RMSE = 0.326` including the `5 kb` diagonal-clipped `(145, 150)` pair whose unlooped polymer contact fraction is already `~0.45`).
 
 ### 5. Whole-Genome 1 kb Scaling (ENCODE A673, 24 chroms, `1.68B` contacts, `--max-dist 2000000`)
-- **`159.6 s`** wall time (`chr1` in `12.5 s`), **`1.43 GB` peak footprint** (`2.01 GB` max RSS).
+- **`159.6 s`** wall time (`chr1` in `12.5 s`), **`1.43 GB` peak footprint** (`2.01 GB` max RSS; `--barriers-out`/`--stripes-out` now stream per chromosome without retaining `Model1D` in RAM).
 
-## When to Use `rusty-loops` vs. `rusty-hiccups`
-- **Use `rusty-loops`** at ultra-high resolution (`500 bp – 2 kb` Micro-C / RCMC) when you want higher sensitivity and matched-K F1 on multi-platform / CTCF / clustered `< 50 kb` E–P microcompartments, directional extrusion stripes & barriers, cohesin processivity ($\lambda$), physical 1-bin spike rejection, or cohesin-dependence attribution ($\pi_{\text{ext}}$).
-- **Use `rusty-hiccups`** at standard Hi-C resolutions (`5–10 kb`) where the polymer PSF collapses to 1 bin and classic 4-kernel HiCCUPS is faster and achieves higher recall and top-K precision (`4DN_MULTI_>=2` `10 kb` `F1 = 0.512` vs `0.274`).
+## Known Limitations & Honest Caveats
+- **Equilibrium Gaussian hub assumption (`hub_network`):** `direct_fraction` models hubs as an equilibrium Gaussian polymer network. While it cleanly separates asynchronous bystander triangles (`1.000 / 1.000 / 0.000`) and `35 kb`-spaced cliques (`0.703`) in 3D simulations and adds `+0.012–0.017` CV AUROC above `LRT` for CTCF ChIA-PET on HFFc6 `hub_size >= 3`, its incremental value above `LRT` on broader orthogonal antibody sets is modest (`+0.001–0.009`), and anchors spaced `<= 5 kb` apart exhibit mechanical colinearity. `direct_fraction` and `direct_spring_k` are therefore strictly non-destructive annotations.
+- **AbLE absolute scale (`--able-k`):** Fixed-radius `I_able / Z_1kb` achieves strong depth (`1.10×` across `5×`) and cross-resolution (`1.27×` across `2 kb / 5 kb`) stability, but the default scalar `--able-k 0.25` is an empirical Micro-C calibration (yielding `~2–4%` median on whole-genome Micro-C and `~0.25–0.70×` of raw single-cell contact fraction on the Langevin polymer) rather than an exact first-principles constant across all crosslinking protocols.
+- **Micro-C `< 2 kb` fiber dip (`ps_scaling`):** In mammalian Micro-C, the short-scale nucleosome-fiber log-derivative minimum lies below `2 kb` (`g(2 kb) ≈ -2.04` still falling), so `dip_scale_bp` and `est_loop_density_per_mb` honestly report `0.0` on Micro-C maps; `est_loop_density_per_mb` activates only in the Hi-C regime (`dip_scale_bp >= 8 kb`). On `RAD21-AID`, `GENOME` `extrusion_shoulder_detected` is `false` (`prom = 0.000`), though `2–4 / 19` individual chromosomes can still exhibit weak compartment humps near `0.12`.
+- **Long-range `> 2 Mb` $\pi_{\text{ext}}$ limit:** Beyond `2 Mb` (`5 kb 2–5 Mb` stratum), `pi_ext` has no predictive power (`AUROC = 0.470`) because >2 Mb contacts are dominated by Polycomb/compartment clustering rather than intra-TAD extrusion corners.
+- **Coarse resolutions (`5–10 kb`):** Use `rusty-hiccups` at standard Hi-C resolutions (`5–10 kb`), where the polymer PSF collapses to 1 bin and 4-kernel HiCCUPS is faster and achieves higher `10 kb` F1 (`0.512` vs `0.274`). Use `rusty-loops` at ultra-high resolution (`500 bp – 2 kb` Micro-C / RCMC) for higher sensitivity, clustered `< 50 kb` E–P microcompartments, directional barriers/stripes/$\lambda$, 1-bin spike excision, and cohesin-dependence attribution ($\pi_{\text{ext}}$).

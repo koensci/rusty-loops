@@ -29,8 +29,6 @@ pub struct Model1DConfig {
     pub default_lambda_bp: f64,
     /// `L1` barrier sparsity penalty multiplier (in z-score / NB-score units).
     pub barrier_l1_z: f64,
-    /// Quadratic symmetry shrinkage `lambda_sym` pulling unstriped barriers toward `tau_L == tau_R`.
-    pub barrier_sym_penalty: f64,
     /// `L1` stripe sparsity z-score threshold.
     pub stripe_l1_z: f64,
     /// Maximum barrier impedance per edge (`tau_left + tau_right <= max_tau`).
@@ -48,7 +46,6 @@ impl Default for Model1DConfig {
             beta_st: 0.25,
             default_lambda_bp: 250_000.0,
             barrier_l1_z: 3.5,
-            barrier_sym_penalty: 0.25,
             stripe_l1_z: 6.0,
             max_tau_edge: 4.0,
             coarse_res_bp: 5_000,
@@ -106,10 +103,6 @@ pub struct Model1D {
     pub phi: Vec<f64>,
     /// Fitted excluded-volume scaling exponent `alpha_psf in [1.0, 1.5]` from `P0(s)` slope (`10–200 kb`).
     pub alpha_psf: f64,
-    /// Global extrusion-corner attribution scalars `(kappa_bb, kappa_sb, beta_ap)`.
-    pub kappa_bb: f64,
-    pub kappa_sb: f64,
-    pub beta_ap: f64,
     /// Post-Sinkhorn unconditioned empirical diagonal contact sums `sum_i Y_{i, i+d}` (no `B_bg`/`kappa1`).
     pub p_emp_obs: Vec<f64>,
     /// Post-Sinkhorn unconditioned visibility denominators `sum_i v_i v_{i+d}` (no `B_bg`/`kappa1`).
@@ -191,7 +184,8 @@ impl Model1D {
         let ci = self.c[i];
         let cj = self.c[j];
         let p_base = (self.p0[d] + 0.5 * (ci + cj) * self.dp1[d]).max(1e-30);
-        let comp = (self.kappa1 * ci * cj).exp();
+        let k_prod = self.kappa1 * ci * cj;
+        let comp = if k_prod == 0.0 { 1.0 } else { k_prod.exp() };
         p_base * comp
     }
 
@@ -205,7 +199,8 @@ impl Model1D {
         let ci = self.c[i];
         let cj = self.c[j];
         let p_base = (self.p0[d] + 0.5 * (ci + cj) * self.dp1[d]).max(1e-30);
-        let comp = (self.kappa1 * ci * cj).exp();
+        let k_prod = self.kappa1 * ci * cj;
+        let comp = if k_prod == 0.0 { 1.0 } else { k_prod.exp() };
         let b_ext = (-(self.prefix_t[j] - self.prefix_t[i])).exp();
         let b_bg = (1.0 - self.eta) + self.eta * b_ext;
         p_base * comp * b_bg
@@ -246,19 +241,6 @@ impl Model1D {
     #[inline]
     pub fn phi_at(&self, d: usize) -> f64 {
         self.phi[d.min(self.max_dist_bins)]
-    }
-
-    /// 1D-predicted convergent extrusion corner occupancy `f_ab^ext` (combining convergent
-    /// 1D barriers, directional stripes, and continuous sub-threshold directional flank asymmetry;
-    /// zero extra per-pair parameters).
-    ///
-    /// Uses a symmetric `±10 kb` barrier-matching window (bridging `5 kb -> fine` multigrid
-    /// prolongation offsets cleanly) and soft interior attenuation so long-range CTCF loops
-    /// (`200–500 kb`) are not crushed relative to short-range E-P loops!
-    #[inline]
-    pub fn predicted_extrusion_corner(&self, a: usize, b: usize) -> f64 {
-        let (x_bb, x_sb) = self.extrusion_corner_features(a, b);
-        self.kappa_bb * x_bb + self.kappa_sb * x_sb
     }
 
     /// Raw dimensionless `(x_bb, x_sb)` 1D extrusion-corner basis features for loop `(a, b)`
@@ -421,9 +403,6 @@ fn empty_model(
         lambda_bins: (cfg.default_lambda_bp / (res.max(1) as f64)).max(10.0),
         phi: vec![0.1; max_dist + 1],
         alpha_psf: 1.2,
-        kappa_bb: 1.0,
-        kappa_sb: 1.0,
-        beta_ap: 0.25,
         p_emp_obs: vec![0.0; max_dist + 1],
         p_emp_denom: vec![0.0; max_dist + 1],
         z_1kb: 0.0,
