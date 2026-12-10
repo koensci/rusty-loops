@@ -283,7 +283,7 @@ impl Model1D {
             .fold(0.0f64, f64::max);
 
         // Normalize L1 stripe amplitudes into dimensionless `[0, 1]` launch probabilities using `P0(10 kb)`.
-        let d_ref = ((10_000u64 / res) as usize).clamp(1, self.max_dist_bins);
+        let d_ref = ((10_000u64 / res) as usize).clamp(self.ignore_diags.max(1), self.max_dist_bins);
         let p_ref = self.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
         let st_scale = (d_ref as f64).powf(-self.beta_st) / p_ref;
         let p_a_sr = 1.0 - (-(ga_r * st_scale)).exp();
@@ -1996,14 +1996,8 @@ fn estimate_lambda_from_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1
     ];
     let max_lam_bp = (3.0 * (max_d as f64) * res).max(250_000.0);
     let old_lam = m.lambda_bins;
-    let mut best_lam = old_lam;
-    let mut best_ll = f64::NEG_INFINITY;
 
-    for &lam_bp in &lam_candidates_bp {
-        if lam_bp > max_lam_bp {
-            continue;
-        }
-        let lam_b = (lam_bp / res).max(10.0);
+    let eval_lam_ll = |lam_b: f64| -> f64 {
         // Profile-optimize a single global amplitude multiplier `c_amp > 0` via 5 damped NB Newton steps
         // ONLY for evaluating the profile likelihood of `lam_b` (never remove L1 shrinkage from `gamma`!).
         let mut c_amp = 1.0f64;
@@ -2027,9 +2021,70 @@ fn estimate_lambda_from_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1
             let u = base_st * (-df / lam_b).exp();
             ll += nb_loglik_kernel(y, bg_mu + c_amp * u, phi);
         }
+        ll
+    };
+
+    let valid_grid: Vec<f64> = lam_candidates_bp
+        .iter()
+        .copied()
+        .filter(|&l| l <= max_lam_bp)
+        .collect();
+    if valid_grid.is_empty() {
+        return;
+    }
+
+    let mut best_grid_idx = 0usize;
+    let mut best_ll = f64::NEG_INFINITY;
+    for (idx, &lam_bp) in valid_grid.iter().enumerate() {
+        let lam_b = (lam_bp / res).max(10.0);
+        let ll = eval_lam_ll(lam_b);
         if ll > best_ll {
             best_ll = ll;
-            best_lam = lam_b;
+            best_grid_idx = idx;
+        }
+    }
+
+    // Continuous 8-step log-space golden-section refinement around `valid_grid[best_grid_idx]`
+    // eliminating coarse ~1.4x grid-quantization ties in `< 0.5 ms`.
+    let mut lo_ln = valid_grid[best_grid_idx.saturating_sub(1)].ln();
+    let mut hi_ln = valid_grid[(best_grid_idx + 1).min(valid_grid.len() - 1)].ln();
+    let mut best_lam = (valid_grid[best_grid_idx] / res).max(10.0);
+    if hi_ln > lo_ln + 1e-4 {
+        let inv_phi = 0.618_033_988_749_894_9_f64;
+        let mut x1 = hi_ln - inv_phi * (hi_ln - lo_ln);
+        let mut x2 = lo_ln + inv_phi * (hi_ln - lo_ln);
+        let mut f1 = eval_lam_ll((x1.exp() / res).max(10.0));
+        let mut f2 = eval_lam_ll((x2.exp() / res).max(10.0));
+        if f1 > best_ll {
+            best_ll = f1;
+            best_lam = (x1.exp() / res).max(10.0);
+        }
+        if f2 > best_ll {
+            best_ll = f2;
+            best_lam = (x2.exp() / res).max(10.0);
+        }
+        for _ in 0..8 {
+            if f1 < f2 {
+                lo_ln = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = lo_ln + inv_phi * (hi_ln - lo_ln);
+                f2 = eval_lam_ll((x2.exp() / res).max(10.0));
+                if f2 > best_ll {
+                    best_ll = f2;
+                    best_lam = (x2.exp() / res).max(10.0);
+                }
+            } else {
+                hi_ln = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = hi_ln - inv_phi * (hi_ln - lo_ln);
+                f1 = eval_lam_ll((x1.exp() / res).max(10.0));
+                if f1 > best_ll {
+                    best_ll = f1;
+                    best_lam = (x1.exp() / res).max(10.0);
+                }
+            }
         }
     }
     m.lambda_bins = best_lam;

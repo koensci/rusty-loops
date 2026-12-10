@@ -311,59 +311,6 @@ impl CoarseCisMatrix {
         self.compute_eigenvector_min_bins(20)
     }
 
-    /// Compute a fine-scale local A/B compartment eigenvector (e.g., `20 kb` bins) directly over the
-    /// active valid span of a single-locus capture (`RCMC` / `Capture-C`, where `200 kb` bins span `< 10`
-    /// blocks), returning a fine-resolution vector `c_fine[0..mat.n_bins]` in `[-1, 1]`.
-    pub fn compute_local_capture_eigenvector(
-        mat: &BandMatrix,
-        valid: &[bool],
-        block_bp: u64,
-    ) -> Vec<f64> {
-        let n = mat.n_bins;
-        let first = match valid.iter().position(|&v| v) {
-            Some(i) => i,
-            None => return vec![0.0; n],
-        };
-        let last = valid.iter().rposition(|&v| v).unwrap_or(first);
-        let span_bins = last - first + 1;
-        let factor = (block_bp / mat.resolution.max(1)).max(1) as usize;
-        let m_blocks = span_bins.div_ceil(factor);
-        if !(16..=400).contains(&m_blocks) {
-            return vec![0.0; n];
-        }
-        let mut local = Self {
-            bin_size_bp: block_bp,
-            n_bins: m_blocks,
-            counts: vec![0.0f32; m_blocks * m_blocks],
-        };
-        for i in first..=last {
-            if !valid[i] {
-                continue;
-            }
-            let bi = (i - first) / factor;
-            let (cols, cnts) = mat.row_slice(i);
-            for (&ju, &c) in cols.iter().zip(cnts.iter()) {
-                let j = ju as usize;
-                if j > last || !valid[j] {
-                    continue;
-                }
-                let bj = (j - first) / factor;
-                if bi != bj {
-                    local.add_sym(bi, bj, c);
-                }
-            }
-        }
-        let ev = local.compute_eigenvector_min_bins(12);
-        let mut out = vec![0.0f64; n];
-        for i in first..=last {
-            if valid[i] {
-                let bi = ((i - first) / factor).min(m_blocks - 1);
-                out[i] = ev[bi];
-            }
-        }
-        out
-    }
-
     fn compute_eigenvector_min_bins(&self, min_valid: usize) -> Vec<f64> {
         let n = self.n_bins;
         if n < min_valid {

@@ -24,7 +24,8 @@ const COARSE_COMPARTMENT_BP: u64 = 200_000;
 ///
 /// Computes symmetric cis marginals over `|j - i| >= ignore_diags`, applies a consistency-scaled
 /// floored log-MAD lower cutoff, and masks upper repeat spikes ONLY when a bin ALSO exceeds `5×`
-/// its local `±100 kb` neighborhood median (so contiguous deep capture loci like RCMC are preserved).
+/// its local `±25–100 kb` neighborhood median (`(25 kb / res).clamp(10, 50)` bins, preserving contiguous
+/// deep capture loci like RCMC).
 pub fn mask_unbalanced_bins(mat: &BandMatrix, ignore_diags: usize) -> Vec<bool> {
     let n = mat.n_bins;
     if n == 0 {

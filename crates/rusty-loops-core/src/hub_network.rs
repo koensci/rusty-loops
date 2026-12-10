@@ -1211,4 +1211,99 @@ mod tests {
         assert!(loops[0].direct_spring_k > 0.0);
         assert!((loops[0].direct_fraction - 1.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn annotate_hub_network_uses_exact_summits_and_filters_sparse_uncalled_noise() {
+        use crate::matrix::ChromBundle;
+        use crate::model1d::{Model1DConfig, fit_model_1d};
+
+        // 200 bins at 1 kb:
+        // - Called loops `(20, 80)` (strongest LRT) and `(82, 140)` share node `{80, 82}` (within 2 kb).
+        // - Uncalled pair `(20, 140)` has only a SINGLE random read (`obs = 1`, `exp ~ 0.15`), which
+        //   MUST be rejected by the `obs >= 4 && z >= 3.0 && r_obs >= 1.5` uncalled-edge floor!
+        // - Loop `(82, 140)` has its sharp signal at exact summit `(82, 140)` (NOT at node_bin `80`).
+        let n = 200usize;
+        let max_d = 150usize;
+        let res = 1_000u64;
+        let mut trips = Vec::new();
+        for i in 0..n {
+            for j in (i + 2)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let mut mu = 12.0 * d.powf(-1.1);
+                if i.abs_diff(20) <= 1 && j.abs_diff(80) <= 1 {
+                    mu += 25.0;
+                }
+                if i.abs_diff(82) <= 1 && j.abs_diff(140) <= 1 {
+                    mu += 25.0;
+                }
+                if i == 20 && j == 140 {
+                    mu = 1.0; // Single noisy read on uncalled distal pair!
+                }
+                if mu >= 0.5 {
+                    trips.push((i as u32, j as u32, mu as f32));
+                }
+            }
+        }
+        let mat = BandMatrix::from_triplets("chrHub".into(), (n as u64) * res, res, n, max_d, &trips);
+        let mask = BinMask::from_valid(vec![true; n], res);
+        let bundle = ChromBundle {
+            matrix: mat,
+            mask,
+            coarse_cis: None,
+        };
+        let mut model = fit_model_1d(&bundle, &Model1DConfig::default());
+        model.v.fill(1.0);
+        for (d, slot) in model.p0.iter_mut().enumerate().take(max_d + 1).skip(1) {
+            *slot = 12.0 * (d as f64).powf(-1.1);
+        }
+        model.dp1.fill(0.0);
+        model.kappa1 = 0.0;
+
+        let make_l = |b1: u32, b2: u32, lrt: f64| BiophysicalLoop {
+            chrom: "chrHub".into(),
+            start1: (b1 as u64) * res,
+            end1: (b1 as u64 + 1) * res,
+            start2: (b2 as u64) * res,
+            end2: (b2 as u64 + 1) * res,
+            bin1: b1,
+            bin2: b2,
+            summit_obs: 25.0,
+            summit_mu0: 1.0,
+            support_obs: 100.0,
+            support_mu_null: 10.0,
+            rel_occupancy: 1.0,
+            extrusion_pred: 0.0,
+            extrusion_fraction: 0.0,
+            affinity_occupancy: 1.0,
+            lrt,
+            p_value: 1e-10,
+            q_value: 1e-8,
+            halo_deviance_frac: 0.5,
+            component_tethers: 1,
+            abs_loop_prob: 0.1,
+            direct_fraction: 0.0,
+            direct_spring_k: 0.0,
+            hub_size: 0,
+        };
+        let mut loops = vec![make_l(20, 80, 100.0), make_l(82, 140, 80.0)];
+        let cache = annotate_hub_network(&bundle.matrix, &bundle.mask, &model, &mut loops);
+
+        assert_eq!(loops[0].hub_size, 3);
+        assert_eq!(loops[1].hub_size, 3);
+        // Exact summit query on `(82, 140)` recovers strong positive spring even though node_bin is `80`!
+        assert!(
+            loops[1].direct_spring_k > 0.5 && loops[1].direct_fraction > 0.9,
+            "exact summit query on (82, 140) failed: k={:.4}, df={:.4}",
+            loops[1].direct_spring_k,
+            loops[1].direct_fraction
+        );
+        // Uncalled distal pair `(0, 2)` had `obs ~ 1 < 4` so it must NOT steal direct_fraction from `(20, 80)`!
+        assert!(
+            loops[0].direct_spring_k > 0.5 && loops[0].direct_fraction > 0.9,
+            "sparse 1-read uncalled pair polluted (20, 80): k={:.4}, df={:.4}",
+            loops[0].direct_spring_k,
+            loops[0].direct_fraction
+        );
+        assert!(cache.summit_stats.contains_key(&(82, 140)));
+    }
 }

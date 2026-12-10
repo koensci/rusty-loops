@@ -432,9 +432,17 @@ pub fn deconvolve_chrom(
                         continue;
                     }
                     let dj_bp = ((rj as isize - b as isize) as f64) * res_f;
-                    if di_sq + dj_bp * dj_bp > r_able_sq + 1e-6 && !is_summit {
+                    let dist_sq = di_sq + dj_bp * dj_bp;
+                    if dist_sq > r_able_sq + 1e-6 && !is_summit {
                         continue;
                     }
+                    // Boundary pixels centered exactly on `dist == R_able` (e.g. `±1` cardinal bins at `5 kb`)
+                    // straddle the `5 kb` circle boundary 50/50 -> weight by `0.5` (`75 kb²` vs `78.5 kb²` exact disk).
+                    let pix_w = if !is_summit && dist_sq >= r_able_sq - 1e-3 {
+                        0.5
+                    } else {
+                        1.0
+                    };
                     let key = (ri as u32, rj as u32);
                     let y_val = spike_clamps.get(&key).copied().unwrap_or(raw_y);
                     let mut other_mu = 0.0f64;
@@ -447,7 +455,7 @@ pub fn deconvolve_chrom(
                     }
                     let mu_bg = model.mu_bg_stripe(ri, rj);
                     let vv_safe = if is_summit { (vi * vj).max(0.05) } else { vi * vj };
-                    i_able_signed += (y_val - mu_bg - other_mu) / vv_safe;
+                    i_able_signed += pix_w * (y_val - mu_bg - other_mu) / vv_safe;
                 }
             }
             let integrated_excess = i_able_signed.max(0.0);
@@ -1947,6 +1955,7 @@ fn solve_component_omp(
             let z_deficit = (halo_mu_full - halo_obs) / halo_var_full.max(1e-12).sqrt();
             if norm_sf(z_deficit) < 0.01 {
                 spikes_rejected += 1;
+                excised_spikes.push((a as u32, b as u32, model.mu_bg_stripe(a, b)));
                 continue;
             }
         }
@@ -2131,7 +2140,12 @@ fn compute_extrusion_fraction(
                     if rj >= j1 {
                         break;
                     }
-                    if rj > ri && rj - ri <= max_d && mask.valid[rj] && model.v[rj] > 0.0 {
+                    if rj > ri
+                        && rj - ri >= model.ignore_diags
+                        && rj - ri <= max_d
+                        && mask.valid[rj]
+                        && model.v[rj] > 0.0
+                    {
                         obs += cnts[p] as f64;
                     }
                     p += 1;
@@ -2154,7 +2168,7 @@ fn compute_extrusion_fraction(
             for &ri in &valid_rows {
                 let vi = model.v[ri];
                 for &rj in &valid_cols {
-                    if rj > ri && rj - ri <= max_d {
+                    if rj > ri && rj - ri >= model.ignore_diags && rj - ri <= max_d {
                         let d = rj - ri;
                         let mu = vi * model.v[rj] * model.poly_rate(ri, rj).max(1e-12);
                         exp += mu;
