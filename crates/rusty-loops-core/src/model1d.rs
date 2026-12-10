@@ -110,6 +110,12 @@ pub struct Model1D {
     pub kappa_bb: f64,
     pub kappa_sb: f64,
     pub beta_ap: f64,
+    /// Post-Sinkhorn unconditioned empirical diagonal contact sums `sum_i Y_{i, i+d}` (no `B_bg`/`kappa1`).
+    pub p_emp_obs: Vec<f64>,
+    /// Post-Sinkhorn unconditioned visibility denominators `sum_i v_i v_{i+d}` (no `B_bg`/`kappa1`).
+    pub p_emp_denom: Vec<f64>,
+    /// Analytic tail-bridged 1-kb-equivalent cis probability normalizer `Z_1kb` for AbLE calibration.
+    pub z_1kb: f64,
 }
 
 impl Model1D {
@@ -173,6 +179,20 @@ impl Model1D {
                 }
             }
         }
+    }
+
+    /// Un-barriered, un-striped polymer + compartment baseline rate `M_poly(i, j)` (`i < j`, `b_bg = 1.0`).
+    #[inline]
+    pub fn poly_rate(&self, i: usize, j: usize) -> f64 {
+        let d = j - i;
+        if d == 0 || d > self.max_dist_bins {
+            return 0.0;
+        }
+        let ci = self.c[i];
+        let cj = self.c[j];
+        let p_base = (self.p0[d] + 0.5 * (ci + cj) * self.dp1[d]).max(1e-30);
+        let comp = (self.kappa1 * ci * cj).exp();
+        p_base * comp
     }
 
     /// Polymer + compartment + background insulation rate `M_bg(i, j)` (`i < j`).
@@ -404,6 +424,9 @@ fn empty_model(
         kappa_bb: 1.0,
         kappa_sb: 1.0,
         beta_ap: 0.25,
+        p_emp_obs: vec![0.0; max_dist + 1],
+        p_emp_denom: vec![0.0; max_dist + 1],
+        z_1kb: 0.0,
     };
     m.refresh_caches();
     m
@@ -538,6 +561,13 @@ fn fit_single_scale(
     estimate_phi_by_dist(mat, mask, &mut m);
     m.alpha_psf = estimate_alpha_psf(&m.p0, res, max_d);
     m.refresh_caches();
+
+    // Compute strictly unconditioned post-Sinkhorn empirical P(s) (`no B_bg, no kappa1, no dP1`)
+    // and analytic tail-bridged 1-kb cis normalizer `Z_1kb` for Polovnikov scaling & AbLE probability.
+    let (emp_obs, emp_den) = crate::ps_scaling::compute_empirical_ps(mat, mask, &m.v, max_d);
+    m.z_1kb = crate::ps_scaling::compute_z_1kb(&emp_obs, &emp_den, res, m.ignore_diags, m.alpha_psf);
+    m.p_emp_obs = emp_obs;
+    m.p_emp_denom = emp_den;
 
     m
 }

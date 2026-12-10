@@ -17,6 +17,7 @@ use rusty_loops_core::caller::{
 use rusty_loops_core::io::{
     CoolerLoadOptions, CoolerReader, PairsLoadOptions, load_pairs_file, read_chrom_sizes,
 };
+use rusty_loops_core::ps_scaling::{GenomePsPool, write_scaling_tsv};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +44,18 @@ struct Cli {
     /// Optional output path for quarantined off-diagonal SV blocks BEDPE
     #[arg(long = "sv-out")]
     sv_out: Option<PathBuf>,
+
+    /// Optional output path for per-chromosome & genome-wide P(s) log-derivative scaling TSV
+    #[arg(long = "scaling-out")]
+    scaling_out: Option<PathBuf>,
+
+    /// AbLE absolute looping probability calibration factor (default: 0.25)
+    #[arg(long = "able-k", default_value_t = 0.25)]
+    able_k: f64,
+
+    /// Effective cross-linking/capture length scale v0_eff in bp for Polovnikov dip density (default: 1500)
+    #[arg(long = "capture-len-bp", default_value_t = 1500.0)]
+    capture_len_bp: f64,
 
     /// Resolution in base pairs (required for `.pairs`/`.pairs.gz` or `.mcool` without `::resolutions/<bp>`)
     #[arg(short = 'r', long = "resolution")]
@@ -123,6 +136,16 @@ fn main() -> Result<()> {
         bail!("--min-dist ({mn}) must be strictly less than --max-dist ({mx})");
     }
 
+    if !cli.able_k.is_finite() || cli.able_k <= 0.0 {
+        bail!("--able-k must be finite and > 0, got {}", cli.able_k);
+    }
+    if !cli.capture_len_bp.is_finite() || cli.capture_len_bp <= 0.0 {
+        bail!(
+            "--capture-len-bp must be finite and > 0, got {}",
+            cli.capture_len_bp
+        );
+    }
+
     let mut dedup_chroms = Vec::new();
     let mut seen_chroms = HashSet::new();
     for c in &cli.chroms {
@@ -139,6 +162,8 @@ fn main() -> Result<()> {
     cfg.deconvolve.max_dist_bp = cli.max_dist_bp;
     cfg.deconvolve.quarantine_sv = !cli.no_sv_quarantine;
     cfg.deconvolve.filter_spikes = !cli.no_spike_filter;
+    cfg.deconvolve.able_k = cli.able_k;
+    cfg.scaling.capture_len_bp = cli.capture_len_bp;
 
     let is_pairs = cli.input.ends_with(".pairs")
         || cli.input.ends_with(".pairs.gz")
@@ -147,6 +172,7 @@ fn main() -> Result<()> {
     let mut all_loops = Vec::new();
     let mut all_svs = Vec::new();
     let mut all_results = Vec::new();
+    let mut ps_pool: Option<GenomePsPool> = None;
     let mut total_m_eff = 0usize;
     let mut n_chroms_run = 0usize;
 
@@ -177,6 +203,19 @@ fn main() -> Result<()> {
             n_chroms_run += 1;
             all_loops.extend(r.output.loops.clone());
             all_svs.extend(r.output.sv_candidates.clone());
+            if cli.scaling_out.is_some() {
+                let has_st =
+                    !r.model.active_right_stripes.is_empty() || !r.model.active_left_stripes.is_empty();
+                let pool = ps_pool
+                    .get_or_insert_with(|| GenomePsPool::new(r.model.resolution, r.model.ignore_diags));
+                pool.push_chrom(
+                    r.scaling.clone(),
+                    &r.model.p_emp_obs,
+                    &r.model.p_emp_denom,
+                    r.chrom_len_bp,
+                    has_st,
+                );
+            }
             if cli.barriers_out.is_some() || cli.stripes_out.is_some() {
                 all_results.push(r);
             }
@@ -215,6 +254,19 @@ fn main() -> Result<()> {
             n_chroms_run += 1;
             all_loops.extend(r.output.loops.clone());
             all_svs.extend(r.output.sv_candidates.clone());
+            if cli.scaling_out.is_some() {
+                let has_st =
+                    !r.model.active_right_stripes.is_empty() || !r.model.active_left_stripes.is_empty();
+                let pool = ps_pool
+                    .get_or_insert_with(|| GenomePsPool::new(r.model.resolution, r.model.ignore_diags));
+                pool.push_chrom(
+                    r.scaling.clone(),
+                    &r.model.p_emp_obs,
+                    &r.model.p_emp_denom,
+                    r.chrom_len_bp,
+                    has_st,
+                );
+            }
             if cli.barriers_out.is_some() || cli.stripes_out.is_some() {
                 all_results.push(r);
             }
@@ -235,6 +287,9 @@ fn main() -> Result<()> {
     }
     if let Some(ref p) = cli.sv_out {
         write_sv_bedpe(BufWriter::new(File::create(p)?), &all_svs)?;
+    }
+    if let (Some(p), Some(pool)) = (&cli.scaling_out, &ps_pool) {
+        write_scaling_tsv(BufWriter::new(File::create(p)?), pool, &cfg.scaling)?;
     }
 
     info!(

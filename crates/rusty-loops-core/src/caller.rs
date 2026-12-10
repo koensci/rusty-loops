@@ -8,12 +8,14 @@ use tracing::info;
 use crate::deconvolve::{BiophysicalLoop, DeconvolveConfig, DeconvolveOutput, SvCandidate, deconvolve_chrom};
 use crate::matrix::ChromBundle;
 use crate::model1d::{Model1D, Model1DConfig, fit_model_1d};
+use crate::ps_scaling::{PsScalingConfig, PsScalingSummary, analyze_ps_scaling};
 
 /// Top-level configuration for `rusty-loops`.
 #[derive(Debug, Clone, Default)]
 pub struct BiophysicalConfig {
     pub model1d: Model1DConfig,
     pub deconvolve: DeconvolveConfig,
+    pub scaling: PsScalingConfig,
 }
 
 /// Complete per-chromosome biophysical deconvolution result.
@@ -23,6 +25,7 @@ pub struct ChromBiophysicalResult {
     pub chrom_len_bp: u64,
     pub model: Model1D,
     pub output: DeconvolveOutput,
+    pub scaling: PsScalingSummary,
 }
 
 /// Run the full multigrid 1D + local 2D biophysical deconvolution pipeline on one chromosome.
@@ -40,6 +43,21 @@ pub fn call_chrom_biophysical(
         .filter(|&(l, r)| l + r > 0.0)
         .count();
     let n_stripes = model.active_right_stripes.len() + model.active_left_stripes.len();
+    let anchored_lam_bp = if n_stripes > 0 {
+        model.lambda_bins * (model.resolution as f64)
+    } else {
+        0.0
+    };
+    let scaling = analyze_ps_scaling(
+        &bundle.matrix.chrom,
+        &model.p_emp_obs,
+        &model.p_emp_denom,
+        model.resolution,
+        model.ignore_diags,
+        anchored_lam_bp,
+        model.alpha_psf,
+        &cfg.scaling,
+    );
 
     info!(
         chrom = %bundle.matrix.chrom,
@@ -50,6 +68,8 @@ pub fn call_chrom_biophysical(
         loops = output.loops.len(),
         spikes_rejected = output.n_spikes_rejected,
         sv_blocks = output.sv_candidates.len(),
+        unanchored_loop_kb = format_args!("{:.0}", scaling.unanchored_loop_size_bp / 1_000.0),
+        shoulder_prom = format_args!("{:.3}", scaling.shoulder_prominence),
         "Completed biophysical chromosome deconvolution"
     );
 
@@ -58,6 +78,7 @@ pub fn call_chrom_biophysical(
         chrom_len_bp: bundle.matrix.chrom_len_bp,
         model,
         output,
+        scaling,
     }
 }
 
@@ -86,7 +107,7 @@ pub fn write_loops_bedpe<W: Write>(mut w: W, loops: &[BiophysicalLoop]) -> io::R
         "chrom1\tstart1\tend1\tchrom2\tstart2\tend2\tname\tscore\tstrand1\tstrand2\t\
          summit_obs\tsummit_mu0\tsupport_obs\tsupport_mu_null\trel_occupancy\t\
          extrusion_pred\textrusion_fraction\taffinity_occupancy\tlrt\tp_value\tq_value\t\
-         halo_deviance_frac\tcomponent_tethers"
+         halo_deviance_frac\tcomponent_tethers\tabs_loop_prob\tdirect_fraction\tdirect_spring_k\thub_size"
     )?;
     for (idx, l) in loops.iter().enumerate() {
         writeln!(
@@ -94,7 +115,7 @@ pub fn write_loops_bedpe<W: Write>(mut w: W, loops: &[BiophysicalLoop]) -> io::R
             "{}\t{}\t{}\t{}\t{}\t{}\tloop_{}\t{:.6}\t.\t.\t\
              {:.0}\t{:.6}\t{:.0}\t{:.6}\t{:.6}\t\
              {:.6}\t{:.4}\t{:.6}\t{:.4}\t{:.6e}\t{:.6e}\t\
-             {:.4}\t{}",
+             {:.4}\t{}\t{:.5}\t{:.4}\t{:.5}\t{}",
             l.chrom,
             l.start1,
             l.end1,
@@ -116,6 +137,10 @@ pub fn write_loops_bedpe<W: Write>(mut w: W, loops: &[BiophysicalLoop]) -> io::R
             l.q_value,
             l.halo_deviance_frac,
             l.component_tethers,
+            l.abs_loop_prob,
+            l.direct_fraction,
+            l.direct_spring_k,
+            l.hub_size,
         )?;
     }
     w.flush()

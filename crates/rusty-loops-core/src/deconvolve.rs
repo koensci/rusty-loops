@@ -40,6 +40,8 @@ pub struct DeconvolveConfig {
     pub quarantine_sv: bool,
     /// Enable deviance-split polymer halo-consistency 1-bin spike filter (`true`).
     pub filter_spikes: bool,
+    /// AbLE absolute looping probability calibration factor (`0.25` default for cosine-tapered PSF).
+    pub able_k: f64,
 }
 
 impl Default for DeconvolveConfig {
@@ -54,6 +56,7 @@ impl Default for DeconvolveConfig {
             max_tethers_per_component: 256,
             quarantine_sv: true,
             filter_spikes: true,
+            able_k: 0.25,
         }
     }
 }
@@ -108,6 +111,14 @@ pub struct BiophysicalLoop {
     pub halo_deviance_frac: f64,
     /// Number of co-deconvolved tethers in this local overlap component.
     pub component_tethers: usize,
+    /// AbLE-calibrated absolute single-cell looping probability in `[0, 1]`.
+    pub abs_loop_prob: f64,
+    /// Per-hub fBm Gaussian network leave-one-spring-out direct coupling fraction in `[0, 1]`.
+    pub direct_fraction: f64,
+    /// Per-hub HIPPS-DIMES fitted direct physical tether spring constant `k_uv >= 0`.
+    pub direct_spring_k: f64,
+    /// Number of anchor nodes `K` in this loop's connected polymer network hub.
+    pub hub_size: usize,
 }
 
 /// Complete deconvolution output for one chromosome.
@@ -300,6 +311,12 @@ pub fn deconvolve_chrom(
         let s2 = (call.bin2 as u64) * res;
         let e2 = (s2 + res).min(mat.chrom_len_bp);
 
+        let abs_loop_prob = if model.z_1kb > 1e-12 {
+            (cfg.able_k * call.integrated_excess / model.z_1kb).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         loops.push(BiophysicalLoop {
             chrom: mat.chrom.clone(),
             start1: s1,
@@ -321,8 +338,16 @@ pub fn deconvolve_chrom(
             q_value: q,
             halo_deviance_frac: call.halo_deviance_frac,
             component_tethers: call.component_tethers,
+            abs_loop_prob,
+            direct_fraction: 1.0,
+            direct_spring_k: 0.0,
+            hub_size: 2,
         });
     }
+
+    // 7. Per-hub fBm Gaussian polymer network inversion (separates direct tethers from
+    //    transitive polymer-mediated bystander triangles before `BandMatrix` is dropped).
+    crate::hub_network::annotate_hub_network(mat, mask, model, &mut loops);
 
     DeconvolveOutput {
         loops,
@@ -914,6 +939,7 @@ struct RawLoopCall {
     p_value: f64,
     halo_deviance_frac: f64,
     component_tethers: usize,
+    integrated_excess: f64,
 }
 
 struct ActiveTether {
@@ -1619,6 +1645,7 @@ fn solve_component_omp(
         let mut ll_full_center = 0.0;
         let mut ll_full_halo = 0.0;
         let mut support_obs = 0.0;
+        let mut integrated_excess = 0.0;
         let mut halo_obs = 0.0;
         let mut halo_mu0_bg = 0.0;
         let mut halo_mu_tether = 0.0;
@@ -1633,6 +1660,10 @@ fn solve_component_omp(
             let mu_f = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
             let ll_f = nb_loglik_kernel(y, mu_f, phi);
             support_obs += y;
+            let vv = model.v[e.i as usize] * model.v[e.j as usize];
+            if vv > 1e-18 {
+                integrated_excess += f_hat * (e.unit_mu / vv);
+            }
             if e.i as usize == a && e.j as usize == b {
                 ll_full_center += ll_f;
             } else {
@@ -1778,6 +1809,7 @@ fn solve_component_omp(
             p_value: p_cal,
             halo_deviance_frac: halo_frac,
             component_tethers: comp_size,
+            integrated_excess,
         });
     }
 

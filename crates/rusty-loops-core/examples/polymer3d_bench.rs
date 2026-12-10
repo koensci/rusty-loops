@@ -38,6 +38,10 @@ const TRUE_EP_LOOPS: [(usize, usize); 6] = [
 ];
 
 const SPIKES: [(usize, usize); 3] = [(40, 95), (275, 345), (460, 515)];
+// Gate 5a pure-bystander triangle: strong direct attraction on (290, 325) and (325, 360),
+// ZERO direct attraction on (290, 360)!
+const BYSTANDER_LEGS: [(usize, usize); 2] = [(290, 325), (325, 360)];
+const BYSTANDER_PAIR: (usize, usize) = (290, 360);
 
 struct Rng64(u64);
 
@@ -83,6 +87,7 @@ struct SimOpts {
     with_cohesin: bool,
     with_ctcf: bool,
     with_ep: bool,
+    with_bystander_tri: bool,
     inject_spikes: bool,
     p_unload: f64,
     p_capture: f64,
@@ -91,7 +96,8 @@ struct SimOpts {
 
 /// Simulate `n_cells` completely independent equilibrated 3D Langevin polymer trajectories
 /// and harvest ONE snapshot per cell (zero temporal autocorrelation!).
-fn simulate_decorrelated_3d_contacts(opts: SimOpts) -> BandMatrix {
+/// Also returns exact ground-truth single-cell 3D contact fraction `p_true(i, j)` (`r < r_capture`).
+fn simulate_decorrelated_3d_contacts(opts: SimOpts) -> (BandMatrix, HashMap<(u32, u32), f64>) {
     let dt = 0.015f64;
     let noise_amp = (2.0 * dt).sqrt();
     let k_bond = 18.0f64;
@@ -106,10 +112,12 @@ fn simulate_decorrelated_3d_contacts(opts: SimOpts) -> BandMatrix {
     let chunk_size = 64usize;
     let n_chunks = opts.n_cells.div_ceil(chunk_size);
 
-    let chunk_maps: Vec<HashMap<(u32, u32), u32>> = (0..n_chunks)
+    type ContactMap = HashMap<(u32, u32), u32>;
+    let chunk_maps: Vec<(ContactMap, ContactMap)> = (0..n_chunks)
         .into_par_iter()
         .map(|cid| {
             let mut counts: HashMap<(u32, u32), u32> = HashMap::new();
+            let mut true_contacts: HashMap<(u32, u32), u32> = HashMap::new();
             let c_lo = cid * chunk_size;
             let c_hi = ((cid + 1) * chunk_size).min(opts.n_cells);
             let mut pos = vec![[0.0f64; 3]; N_BEADS];
@@ -296,6 +304,26 @@ fn simulate_decorrelated_3d_contacts(opts: SimOpts) -> BandMatrix {
                         }
                     }
 
+                    if opts.with_bystander_tri {
+                        // Strong direct harmonic springs ONLY on legs (290, 325) & (325, 360),
+                        // ZERO direct attraction on (290, 360) -> tests transitive bystander detection!
+                        for &(i, j) in &BYSTANDER_LEGS {
+                            let dx = pos[j][0] - pos[i][0];
+                            let dy = pos[j][1] - pos[i][1];
+                            let dz = pos[j][2] - pos[i][2];
+                            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                            if r > 0.95 {
+                                let fmag = 12.0 * (r - 0.95).min(4.0) / r;
+                                force[i][0] += fmag * dx;
+                                force[i][1] += fmag * dy;
+                                force[i][2] += fmag * dz;
+                                force[j][0] -= fmag * dx;
+                                force[j][1] -= fmag * dy;
+                                force[j][2] -= fmag * dz;
+                            }
+                        }
+                    }
+
                     let mut com = [0.0; 3];
                     for p in &pos {
                         com[0] += p[0];
@@ -329,22 +357,33 @@ fn simulate_decorrelated_3d_contacts(opts: SimOpts) -> BandMatrix {
                             continue;
                         }
                         let dz = pj[2] - pi[2];
-                        if dxy + dz * dz < r_capture2 && rng.uniform() < opts.p_capture {
-                            *counts.entry((i as u32, j as u32)).or_insert(0) += 1;
+                        if dxy + dz * dz < r_capture2 {
+                            *true_contacts.entry((i as u32, j as u32)).or_insert(0) += 1;
+                            if rng.uniform() < opts.p_capture {
+                                *counts.entry((i as u32, j as u32)).or_insert(0) += 1;
+                            }
                         }
                     }
                 }
             }
-            counts
+            (counts, true_contacts)
         })
         .collect();
 
     let mut merged: HashMap<(u32, u32), u32> = HashMap::new();
-    for m in chunk_maps {
+    let mut merged_true: HashMap<(u32, u32), u32> = HashMap::new();
+    for (m, mt) in chunk_maps {
         for (k, v) in m {
             *merged.entry(k).or_insert(0) += v;
         }
+        for (k, v) in mt {
+            *merged_true.entry(k).or_insert(0) += v;
+        }
     }
+    let true_frac: HashMap<(u32, u32), f64> = merged_true
+        .into_iter()
+        .map(|(k, v)| (k, (v as f64) / (opts.n_cells as f64)))
+        .collect();
     if opts.inject_spikes {
         for &(a, b) in &SPIKES {
             *merged.entry((a as u32, b as u32)).or_insert(0) += 70;
@@ -355,13 +394,16 @@ fn simulate_decorrelated_3d_contacts(opts: SimOpts) -> BandMatrix {
         .map(|((i, j), c)| (i, j, c as f32))
         .collect();
 
-    BandMatrix::from_triplets(
-        "chrPoly3D".into(),
-        (N_BEADS as u64) * RES_BP,
-        RES_BP,
-        N_BEADS,
-        MAX_DIST,
-        &triplets,
+    (
+        BandMatrix::from_triplets(
+            "chrPoly3D".into(),
+            (N_BEADS as u64) * RES_BP,
+            RES_BP,
+            N_BEADS,
+            MAX_DIST,
+            &triplets,
+        ),
+        true_frac,
     )
 }
 
@@ -376,45 +418,71 @@ fn main() {
     let n_cells = 1_600usize;
     println!("=== Gate 3b/4: Decorrelated 3D Langevin Polymer Benchmark ({n_cells} independent cells/condition) ===");
 
-    let null_mat = simulate_decorrelated_3d_contacts(SimOpts {
+    let (null_mat, _) = simulate_decorrelated_3d_contacts(SimOpts {
         n_cells,
         with_cohesin: false,
         with_ctcf: false,
         with_ep: false,
+        with_bystander_tri: false,
         inject_spikes: false,
         p_unload: 0.007,
         p_capture: 0.35,
         base_seed: 202_600,
     });
-    let wt_mat = simulate_decorrelated_3d_contacts(SimOpts {
+    let (wt_mat, wt_true_p) = simulate_decorrelated_3d_contacts(SimOpts {
         n_cells,
         with_cohesin: true,
         with_ctcf: true,
         with_ep: true,
+        with_bystander_tri: false,
         inject_spikes: true,
         p_unload: 0.007,
         p_capture: 0.35,
         base_seed: 202_601,
     });
-    let iaa_mat = simulate_decorrelated_3d_contacts(SimOpts {
+    let (wt_low_mat, _) = simulate_decorrelated_3d_contacts(SimOpts {
+        n_cells,
+        with_cohesin: true,
+        with_ctcf: true,
+        with_ep: true,
+        with_bystander_tri: false,
+        inject_spikes: false,
+        p_unload: 0.007,
+        p_capture: 0.07,
+        base_seed: 202_601,
+    });
+    let (iaa_mat, _) = simulate_decorrelated_3d_contacts(SimOpts {
         n_cells,
         with_cohesin: false,
         with_ctcf: true,
         with_ep: true,
+        with_bystander_tri: false,
         inject_spikes: false,
         p_unload: 0.007,
         p_capture: 0.35,
         base_seed: 202_602,
     });
-    let wapl_mat = simulate_decorrelated_3d_contacts(SimOpts {
+    let (wapl_mat, _) = simulate_decorrelated_3d_contacts(SimOpts {
         n_cells,
         with_cohesin: true,
         with_ctcf: true,
         with_ep: false,
+        with_bystander_tri: false,
         inject_spikes: false,
         p_unload: 0.0025,
         p_capture: 0.35,
         base_seed: 202_603,
+    });
+    let (tri_mat, _) = simulate_decorrelated_3d_contacts(SimOpts {
+        n_cells,
+        with_cohesin: false,
+        with_ctcf: false,
+        with_ep: true,
+        with_bystander_tri: true,
+        inject_spikes: false,
+        p_unload: 0.007,
+        p_capture: 0.35,
+        base_seed: 202_604,
     });
     println!(
         "4 decorrelated 3D ensembles simulated in {:.2} s (NULL={:.0}, WT={:.0}, IAA={:.0}, WAPL={:.0} contacts)",
@@ -439,8 +507,10 @@ fn main() {
 
     let (m_null, out_null) = run(null_mat);
     let (m_wt, out_wt) = run(wt_mat);
+    let (_m_wt_low, out_wt_low) = run(wt_low_mat);
     let (m_iaa, out_iaa) = run(iaa_mat);
     let (m_wapl, _out_wapl) = run(wapl_mat);
+    let (_m_tri, out_tri) = run(tri_mat);
 
     println!(
         "\n--- 1. Pure-Null Control (Zero CTCF, Zero E-P, Zero Spikes) ---\n  NULL loops={} (m_eff={}, empirical FPR={:.4}) | barriers={} | stripes={}",
@@ -629,4 +699,93 @@ fn main() {
         ctcf_iaa,
         ep_iaa,
     );
+
+    // --- 4. Gate 5a: Transitive Bystander Triangle vs Direct 4-Anchor E-P Clique ---
+    println!("\n--- 4. Gate 5a: Per-Hub Polymer Network (Bystander Triangle vs Direct E-P Clique) ---");
+    for &(a, b) in &BYSTANDER_LEGS {
+        if let Some(l) = find_loop(&out_tri.loops, a, b) {
+            println!(
+                "  DIRECT LEG ({a},{b}): direct_frac={:.3}, k={:.4}, hub_size={}",
+                l.direct_fraction, l.direct_spring_k, l.hub_size
+            );
+        }
+    }
+    if let Some(l) = find_loop(&out_tri.loops, BYSTANDER_PAIR.0, BYSTANDER_PAIR.1) {
+        println!(
+            "  BYSTANDER  ({},{}): direct_frac={:.3}, k={:.4}, hub_size={}",
+            BYSTANDER_PAIR.0, BYSTANDER_PAIR.1, l.direct_fraction, l.direct_spring_k, l.hub_size
+        );
+    } else {
+        println!(
+            "  BYSTANDER  ({},{}): not called as focal loop",
+            BYSTANDER_PAIR.0, BYSTANDER_PAIR.1
+        );
+    }
+    let mut clique_df = Vec::new();
+    for &(a, b) in &TRUE_EP_LOOPS {
+        if let Some(l) = find_loop(&out_tri.loops, a, b) {
+            clique_df.push(l.direct_fraction);
+            println!(
+                "  E-P CLIQUE ({a},{b}): direct_frac={:.3}, k={:.4}, hub_size={}",
+                l.direct_fraction, l.direct_spring_k, l.hub_size
+            );
+        }
+    }
+    if !clique_df.is_empty() {
+        let mean_cdf = clique_df.iter().sum::<f64>() / (clique_df.len() as f64);
+        println!("  Mean E-P clique direct_fraction = {mean_cdf:.3}");
+    }
+
+    // --- 5. Gate 5b: AbLE Absolute Looping Probability vs Ground-Truth Single-Cell Contact Fraction ---
+    println!("\n--- 5. Gate 5b: Absolute Looping Probability Calibration & 5x Depth Invariance ---");
+    let mut xs_true = Vec::new();
+    let mut ys_pred = Vec::new();
+    let mut depth_ratios = Vec::new();
+    for &(a, b) in TRUE_CTCF_LOOPS.iter().chain(TRUE_EP_LOOPS.iter()) {
+        // Exact single-cell ground-truth contact probability in 3x3 patch around (a, b)
+        let mut p_true_max = 0.0f64;
+        for da in -1isize..=1 {
+            for db in -1isize..=1 {
+                let ia = (a as isize + da) as u32;
+                let ib = (b as isize + db) as u32;
+                p_true_max = p_true_max.max(wt_true_p.get(&(ia, ib)).copied().unwrap_or(0.0));
+            }
+        }
+        if let Some(l_hi) = find_loop(&out_wt.loops, a, b) {
+            let p_lo = find_loop(&out_wt_low.loops, a, b).map(|l| l.abs_loop_prob);
+            xs_true.push(p_true_max);
+            ys_pred.push(l_hi.abs_loop_prob);
+            if let Some(pl) = p_lo
+                && l_hi.abs_loop_prob > 1e-4
+            {
+                depth_ratios.push(pl / l_hi.abs_loop_prob);
+            }
+            println!(
+                "  ({:3},{:3}): p_true={:.3} | abs_prob(0.35)={:.3} | abs_prob(0.07)={}",
+                a,
+                b,
+                p_true_max,
+                l_hi.abs_loop_prob,
+                p_lo.map_or_else(|| "MISS".into(), |v| format!("{v:.3}"))
+            );
+        }
+    }
+    if xs_true.len() >= 3 {
+        let nf = xs_true.len() as f64;
+        let mx = xs_true.iter().sum::<f64>() / nf;
+        let my = ys_pred.iter().sum::<f64>() / nf;
+        let cov: f64 = xs_true.iter().zip(&ys_pred).map(|(x, y)| (x - mx) * (y - my)).sum();
+        let vx: f64 = xs_true.iter().map(|x| (x - mx).powi(2)).sum();
+        let vy: f64 = ys_pred.iter().map(|y| (y - my).powi(2)).sum();
+        let r = cov / (vx * vy).sqrt().max(1e-12);
+        depth_ratios.sort_unstable_by(|a, b| a.total_cmp(b));
+        let med_ratio = if !depth_ratios.is_empty() {
+            depth_ratios[depth_ratios.len() / 2]
+        } else {
+            f64::NAN
+        };
+        println!(
+            "  Pearson r(abs_loop_prob, p_true) = {r:.4} | 5x depth median ratio (0.07 / 0.35) = {med_ratio:.3}"
+        );
+    }
 }
