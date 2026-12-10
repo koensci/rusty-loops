@@ -1,0 +1,29 @@
+[package]
+name = "rusty-loops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "rusty-loops"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["hdf5-pure"]
+hdf5-pure = ["rusty-loops-core/hdf5-pure"]
+hdf5-c = ["rusty-loops-core/hdf5-c"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true
+rusty-loops-core = { version = "0.0.1", path = "../rusty-loops-core", default-features = false }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

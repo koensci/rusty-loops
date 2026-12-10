@@ -1,0 +1,6 @@
+/target
+/data
+*.bedpe
+*.bed
+*.log
+.DS_Store

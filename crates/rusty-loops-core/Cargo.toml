@@ -1,0 +1,29 @@
+[package]
+name = "rusty-loops-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core pure-Rust biophysical deconvolution engine for chromatin loops, stripes, barriers, and microcompartments"
+keywords.workspace = true
+categories = ["science::bioinformatics", "algorithms"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["hdf5-pure"]
+hdf5-pure = ["dep:hdf5-pure"]
+hdf5-c = ["dep:hdf5-metno"]
+
+[dependencies]
+flate2.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+hdf5-pure = { version = "0.48", optional = true }
+hdf5-metno = { version = "0.15", optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
