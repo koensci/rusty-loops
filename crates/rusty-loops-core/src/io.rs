@@ -341,7 +341,7 @@ impl CoolerReader {
         } else {
             None
         };
-        let coarse_div = (COARSE_COMPARTMENT_BP / self.resolution.max(1)).max(1) as usize;
+        let res_u64 = self.resolution.max(1);
 
         let init_cap = (total_pix as usize).min(CSR_GROW_STEP);
         let mut row_ptr = vec![0usize; n_bins + 1];
@@ -380,10 +380,11 @@ impl CoolerReader {
                 let local_c = (u2 - bin_start) as usize;
                 let val_f32 = val as f32;
 
-                // Accumulate whole-chromosome 200 kb cis matrix for free in the same pass.
+                // Accumulate whole-chromosome 200 kb cis matrix for free in the same pass
+                // using exact bp coordinates so non-divisor resolutions never phase-drift.
                 if let Some(ref mut cm) = coarse_cis {
-                    let cr = local_r / coarse_div;
-                    let cc = local_c / coarse_div;
+                    let cr = (((local_r as u64) * res_u64) / COARSE_COMPARTMENT_BP) as usize;
+                    let cc = (((local_c as u64) * res_u64) / COARSE_COMPARTMENT_BP) as usize;
                     if cr != cc {
                         cm.add_sym(cr, cc, val_f32);
                     }
@@ -444,6 +445,9 @@ impl CoolerReader {
                 let b2_chunk = self.ds_b2.read_i64_region(&[cursor2], &[chunk_len])?;
                 let cnt_chunk = self.ds_cnt.read_f64_region(&[cursor2], &[chunk_len])?;
                 for k in 0..(chunk_len as usize) {
+                    if b1_chunk[k] < 0 || b2_chunk[k] < 0 {
+                        continue;
+                    }
                     let u1 = b1_chunk[k] as u64;
                     let u2 = b2_chunk[k] as u64;
                     if u1 >= bin_start
@@ -547,7 +551,7 @@ impl CoolerReader {
         } else {
             None
         };
-        let coarse_div = (COARSE_COMPARTMENT_BP / self.resolution.max(1)).max(1) as usize;
+        let res_u64 = self.resolution.max(1);
         let mut cursor = pix_start;
         while cursor < pix_end {
             let end = (cursor + PIXEL_READ_CHUNK as usize).min(pix_end);
@@ -731,12 +735,14 @@ pub fn load_pairs_file(
 
     let mut chrom_sizes = opts.chrom_sizes.clone();
     let mut chrom_order: Vec<String> = Vec::new();
+    let mut chrom_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut col_chr1 = 1usize;
     let mut col_pos1 = 2usize;
     let mut col_chr2 = 3usize;
     let mut col_pos2 = 4usize;
 
     let mut triplets_by_chr: HashMap<String, Vec<(u32, u32, f32)>> = HashMap::new();
+    let mut coarse_by_chr: HashMap<String, HashMap<(u32, u32), f32>> = HashMap::new();
     let mut max_pos_by_chr: HashMap<String, u64> = HashMap::new();
     let res = opts.resolution.max(1);
     let max_d = opts.max_dist_bins;
@@ -749,10 +755,10 @@ pub fn load_pairs_file(
                 if let (Some(c), Some(l)) = (parts.next(), parts.next())
                     && let Ok(len) = l.parse::<u64>()
                 {
-                    if !chrom_sizes.contains_key(c) {
+                    if chrom_seen.insert(c.to_string()) {
                         chrom_order.push(c.to_string());
                     }
-                    chrom_sizes.insert(c.to_string(), len);
+                    chrom_sizes.entry(c.to_string()).or_insert(len);
                 }
             } else if let Some(rest) = line.strip_prefix("#columns:") {
                 for (idx, name) in rest.split_whitespace().enumerate() {
@@ -798,9 +804,20 @@ pub fn load_pairs_file(
                 .or_default()
                 .push((lo as u32, hi as u32, 1.0));
         }
+        let cr = (p1.saturating_sub(1) / COARSE_COMPARTMENT_BP) as u32;
+        let cc = (p2.saturating_sub(1) / COARSE_COMPARTMENT_BP) as u32;
+        if cr != cc {
+            let (clo, chi) = if cr < cc { (cr, cc) } else { (cc, cr) };
+            *coarse_by_chr
+                .entry(c1.to_string())
+                .or_default()
+                .entry((clo, chi))
+                .or_insert(0.0) += 1.0;
+        }
         let m = max_pos_by_chr.entry(c1.to_string()).or_insert(0);
         *m = (*m).max(p1).max(p2);
-        if !chrom_order.iter().any(|x| x == c1) {
+        if !chrom_seen.contains(c1) {
+            chrom_seen.insert(c1.to_string());
             chrom_order.push(c1.to_string());
         }
     }
@@ -832,10 +849,21 @@ pub fn load_pairs_file(
             }
         }
         let mask = BinMask::from_valid(valid, res);
+        let coarse_cis = if len_bp >= 10_000_000 {
+            let mut cm = CoarseCisMatrix::zeros(len_bp, COARSE_COMPARTMENT_BP);
+            if let Some(cmap) = coarse_by_chr.remove(&chrom) {
+                for ((cr, cc), val) in cmap {
+                    cm.add_sym(cr as usize, cc as usize, val);
+                }
+            }
+            Some(cm)
+        } else {
+            None
+        };
         bundles.push(ChromBundle {
             matrix,
             mask,
-            coarse_cis: None,
+            coarse_cis,
         });
     }
     Ok(bundles)

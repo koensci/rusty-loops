@@ -20,6 +20,7 @@ pub struct BiophysicalConfig {
 #[derive(Debug, Clone)]
 pub struct ChromBiophysicalResult {
     pub chrom: String,
+    pub chrom_len_bp: u64,
     pub model: Model1D,
     pub output: DeconvolveOutput,
 }
@@ -54,9 +55,28 @@ pub fn call_chrom_biophysical(
 
     ChromBiophysicalResult {
         chrom: bundle.matrix.chrom.clone(),
+        chrom_len_bp: bundle.matrix.chrom_len_bp,
         model,
         output,
     }
+}
+
+/// Recompute genome-wide Benjamini–Hochberg q-values across all chromosomes using the sum of
+/// per-chromosome `M_eff` hypothesis counts, filtering to `q <= fdr`.
+pub fn apply_global_bh_fdr(loops: &mut Vec<BiophysicalLoop>, total_m_eff: usize, fdr: f64) {
+    if loops.is_empty() {
+        return;
+    }
+    let p_vals: Vec<f64> = loops.iter().map(|l| l.p_value).collect();
+    let q_vals = crate::psf::benjamini_hochberg_meff(&p_vals, total_m_eff);
+    let mut keep = Vec::with_capacity(loops.len());
+    for (mut l, q) in loops.drain(..).zip(q_vals) {
+        if q <= fdr {
+            l.q_value = q;
+            keep.push(l);
+        }
+    }
+    *loops = keep;
 }
 
 /// Write deconvolved chromatin loops / microcompartments in rich BEDPE format.
@@ -98,7 +118,7 @@ pub fn write_loops_bedpe<W: Write>(mut w: W, loops: &[BiophysicalLoop]) -> io::R
             l.component_tethers,
         )?;
     }
-    Ok(())
+    w.flush()
 }
 
 /// Write directional 1D barriers `(tau_left, tau_right)` in BED format.
@@ -127,12 +147,14 @@ pub fn write_barriers_bed<W: Write>(mut w: W, results: &[ChromBiophysicalResult]
             } else {
                 "."
             };
+            let start = pos.saturating_sub(bp / 2).min(res.chrom_len_bp);
+            let end = (pos + bp / 2).min(res.chrom_len_bp);
             writeln!(
                 w,
                 "{}\t{}\t{}\tbarrier_{}\t{:.4}\t{}\t{:.4}\t{:.4}",
                 res.chrom,
-                pos.saturating_sub(bp / 2),
-                pos + bp / 2,
+                start,
+                end,
                 id,
                 tot,
                 pol,
@@ -141,10 +163,10 @@ pub fn write_barriers_bed<W: Write>(mut w: W, results: &[ChromBiophysicalResult]
             )?;
         }
     }
-    Ok(())
+    w.flush()
 }
 
-/// Write directional 1D extrusion stripes `(gamma_right, gamma_left)` in BED format.
+/// Write directional 1D extrusion stripes `(gamma_right, gamma_left)` in coordinate-sorted BED format.
 pub fn write_stripes_bed<W: Write>(mut w: W, results: &[ChromBiophysicalResult]) -> io::Result<()> {
     writeln!(w, "chrom\tstart\tend\tname\tgamma\tdirection\tlambda_bp")?;
     let mut id = 0usize;
@@ -152,36 +174,30 @@ pub fn write_stripes_bed<W: Write>(mut w: W, results: &[ChromBiophysicalResult])
         let m = &res.model;
         let bp = m.resolution;
         let lam_bp = m.lambda_bins * (bp as f64);
+        let mut entries: Vec<(u64, u64, f64, char)> = Vec::with_capacity(
+            m.active_right_stripes.len() + m.active_left_stripes.len(),
+        );
         for &i in &m.active_right_stripes {
-            id += 1;
-            let s = (i as u64) * bp;
-            writeln!(
-                w,
-                "{}\t{}\t{}\tstripe_{}\t{:.4}\t+\t{:.0}",
-                res.chrom,
-                s,
-                s + bp,
-                id,
-                m.gamma_right[i],
-                lam_bp
-            )?;
+            let s = ((i as u64) * bp).min(res.chrom_len_bp);
+            let e = (s + bp).min(res.chrom_len_bp);
+            entries.push((s, e, m.gamma_right[i], '+'));
         }
         for &j in &m.active_left_stripes {
+            let s = ((j as u64) * bp).min(res.chrom_len_bp);
+            let e = (s + bp).min(res.chrom_len_bp);
+            entries.push((s, e, m.gamma_left[j], '-'));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
+        for (s, e, g, dir) in entries {
             id += 1;
-            let s = (j as u64) * bp;
             writeln!(
                 w,
-                "{}\t{}\t{}\tstripe_{}\t{:.4}\t-\t{:.0}",
-                res.chrom,
-                s,
-                s + bp,
-                id,
-                m.gamma_left[j],
-                lam_bp
+                "{}\t{}\t{}\tstripe_{}\t{:.4}\t{}\t{:.0}",
+                res.chrom, s, e, id, g, dir, lam_bp
             )?;
         }
     }
-    Ok(())
+    w.flush()
 }
 
 /// Write quarantined off-diagonal SV candidate blocks in BEDPE format.
@@ -207,5 +223,5 @@ pub fn write_sv_bedpe<W: Write>(mut w: W, svs: &[SvCandidate]) -> io::Result<()>
             s.reason
         )?;
     }
-    Ok(())
+    w.flush()
 }

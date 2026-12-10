@@ -12,12 +12,12 @@ use rayon::prelude::*;
 use crate::dd::Dd;
 
 /// Polynomial truncation order `P` for `exp(kappa1 * c_i * c_j) ≈ sum_{p=0}^{P-1} (kappa1^p / p!) c_i^p c_j^p`.
-/// `P = 4` gives relative error `< 1e-4` for `|kappa1 * c_i * c_j| <= 0.7`, and we use `P + 1 = 5`
-/// moment channels `v_i * c_i^p` (`p = 0..=4`) so both `P0` and `0.5*(c_i + c_j)*dP1` reuse the exact same recurrences.
-pub const PRONY_POLY_P: usize = 4;
+/// `P = 6` gives relative error `< 5e-5` for `|kappa1 * c_i * c_j| <= 0.7`, and we use `P + 1 = 7`
+/// moment channels `v_i * c_i^p` (`p = 0..=6`) so both `P0` and `0.5*(c_i + c_j)*dP1` reuse the exact same recurrences.
+pub const PRONY_POLY_P: usize = 6;
 pub const PRONY_MOMENTS: usize = PRONY_POLY_P + 1;
 
-const FACTORIALS: [f64; PRONY_POLY_P] = [1.0, 1.0, 2.0, 6.0];
+const FACTORIALS: [f64; PRONY_POLY_P] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0];
 
 /// Sum-of-exponentials Prony expansion sharing `R` decay rates `omega_r >= 0.2 / w_max`
 /// for both `P0(s)` and `dP1(s)` on `s in [w_near + 1, w_max]`.
@@ -253,29 +253,30 @@ impl PronyExpansion {
             })
             .collect();
 
-        let mut grad_v = vec![0.0f64; n];
-        let mut enter_tot = vec![0.0f64; n];
-        let mut leave_tot = vec![0.0f64; n];
+        let mut grad_v_dd = vec![Dd::ZERO; n];
+        let mut enter_dd = vec![Dd::ZERO; n];
+        let mut leave_dd = vec![Dd::ZERO; n];
         let mut total_dd = Dd::ZERO;
 
         for (gv_r, ent_r, lv_r, s_r) in &per_mode {
             total_dd = total_dd.add_f64(*s_r);
             for k in 0..n {
-                grad_v[k] += gv_r[k];
-                enter_tot[k] += ent_r[k];
-                leave_tot[k] += lv_r[k];
+                grad_v_dd[k] = grad_v_dd[k].add_f64(gv_r[k]);
+                enter_dd[k] = enter_dd[k].add_f64(ent_r[k]);
+                leave_dd[k] = leave_dd[k].add_f64(lv_r[k]);
             }
         }
+        let grad_v: Vec<f64> = grad_v_dd.into_iter().map(Dd::to_f64).collect();
 
         // Exact telescoping `Dd` prefix sum for `-∂S / ∂tau_{k+1/2} = G[k]`.
         let mut grad_tau = vec![0.0f64; n - 1];
         let mut acc = Dd::ZERO;
         for k in 0..(n - 1) {
-            acc = acc.add_f64(enter_tot[k]).sub_f64(leave_tot[k]);
+            acc = acc.add_dd(enter_dd[k]).sub_dd(leave_dd[k]);
             grad_tau[k] = acc.to_f64();
         }
         // Final boundary check at k = n - 1: `acc` must return to 0.0.
-        let end_acc = acc.add_f64(enter_tot[n - 1]).sub_f64(leave_tot[n - 1]);
+        let end_acc = acc.add_dd(enter_dd[n - 1]).sub_dd(leave_dd[n - 1]);
         let boundary_residual = end_acc.to_f64().abs();
 
         DistalPronyOut {

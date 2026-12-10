@@ -192,10 +192,26 @@ pub fn deconvolve_chrom(
         (SvMask::empty(), Vec::new())
     };
 
-    // 2. Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + exact resolution-invariant `M_eff`.
-    let d_min_cell = ((cfg.psf.lp_bp / (2.0 * (res.max(1) as f64))).floor() as usize).max(1);
+    // 2. Empirical Genomic-Control spatial-correlation variance calibration (`tau_spatial >= 1.0`).
+    // Directly measures `Var_null(Z_PSF)` on ~2,000 deterministic background PSF windows so spatially
+    // correlated 3D polymer / Micro-C pixels never inflate LRTs or break nominal BH-FDR control!
+    let tau_spatial = estimate_psf_spatial_inflation(mat, mask, model, &sv_mask, min_d, max_d, cfg);
+
+    // 3. Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + unconditional resolution-invariant `M_eff`.
+    let d_min_cell = ((cfg.psf.lp_bp / (res.max(1) as f64)).round() as usize).max(1);
     let omp_sep = ((2.0 * cfg.psf.lp_bp) / (res.max(1) as f64)).round().max(2.0) as usize;
-    let (seeds, m_eff) = scan_psf_candidates(mat, mask, model, &sv_mask, min_d, max_d, d_min_cell, omp_sep, cfg);
+    let (seeds, m_eff) = scan_psf_candidates(
+        mat,
+        mask,
+        model,
+        &sv_mask,
+        min_d,
+        max_d,
+        d_min_cell,
+        omp_sep,
+        tau_spatial,
+        cfg,
+    );
     let n_candidates = seeds.len();
     if seeds.is_empty() {
         return DeconvolveOutput {
@@ -207,24 +223,36 @@ pub fn deconvolve_chrom(
         };
     }
 
-    // 3. Partition candidates into independent connected PSF-overlap components (deterministic union-find).
+    // 4. Partition candidates into independent connected PSF-overlap components (deterministic union-find).
     let components = build_overlap_components(&seeds);
     debug!(
         chrom = %mat.chrom,
         m_eff,
+        tau_spatial,
         n_seeds = n_candidates,
         n_components = components.len(),
         n_sv = sv_candidates.len(),
         "Built independent PSF-overlap components for parallel OMP"
     );
 
-    // 4. Solve each connected component independently in parallel via active-set NB OMP +
-    //    `+-1`-bin coordinate snapping + leave-one-tether-out conditional LRT + halo-spike filter.
+    // 5. Solve each connected component independently in parallel via active-set NB OMP +
+    //    `+-1`-bin coordinate snapping + profile leave-one-tether-out LRT + spike excision.
     let per_comp: Vec<(Vec<RawLoopCall>, usize)> = components
         .into_par_iter()
         .map(|comp_indices| {
             let comp_seeds: Vec<SeedCandidate> = comp_indices.iter().map(|&idx| seeds[idx]).collect();
-            solve_component_omp(mat, mask, model, &sv_mask, &comp_seeds, min_d, max_d, omp_sep, cfg)
+            solve_component_omp(
+                mat,
+                mask,
+                model,
+                &sv_mask,
+                &comp_seeds,
+                min_d,
+                max_d,
+                omp_sep,
+                tau_spatial,
+                cfg,
+            )
         })
         .collect();
 
@@ -370,7 +398,10 @@ fn detect_sv_blocks(
         let j0 = bj * block_bins;
         let j1 = ((bj + 1) * block_bins).min(mat.n_bins);
         let step = (block_bins / 8).max(1);
-        let area_scale = (step * step) as f64;
+        let n_i_samp = (i1 - i0).div_ceil(step).max(1);
+        let n_j_samp = (j1 - j0).div_ceil(step).max(1);
+        // Exact area scaling using true sampled grid density (eliminates +16.6%..36x bias on partial blocks).
+        let area_scale = (((i1 - i0) * (j1 - j0)) as f64) / ((n_i_samp * n_j_samp) as f64);
         let mut s = 0.0;
         let mut i = i0;
         while i < i1 {
@@ -405,7 +436,7 @@ fn detect_sv_blocks(
 
     for (bi, bj) in keys {
         let (obs, exp, fold) = fold_map[&(bi, bj)];
-        // Require macroscopic contiguous rearrangement area (`>= 4` hot `50 kb` neighbors, `>= 250 kb` block!)
+        // Require macroscopic contiguous rearrangement area (`>= 3` hot `50 kb` neighbors, `>= 200 kb` block!)
         // so normal diploid super-domains and strong CTCF loops are never falsely quarantined.
         let mut n_hot_neighbors = 0usize;
         for di in bi.saturating_sub(1)..=(bi + 1) {
@@ -420,8 +451,15 @@ fn detect_sv_blocks(
         } else {
             1.0
         };
+        // Compute true lower-left fold directly from `block_obs` / `block_expected` (never defaulting <6x TADs to 1.0!).
         let ll_fold = if bj > bi + 2 {
-            fold_map.get(&(bi + 1, bj - 1)).map_or(1.0, |x| x.2)
+            if let Some(&x) = fold_map.get(&(bi + 1, bj - 1)) {
+                x.2
+            } else {
+                let ll_obs = block_obs.get(&(bi + 1, bj - 1)).copied().unwrap_or(0.0);
+                let ll_exp = block_expected(bi + 1, bj - 1).max(1.0);
+                ll_obs / ll_exp
+            }
         } else {
             1.0
         };
@@ -463,6 +501,157 @@ fn detect_sv_blocks(
     )
 }
 
+/// Deterministic, **TAD- and compartment-immune** Genomic-Control estimator of PSF-level
+/// spatial-correlation variance inflation `tau_spatial = Var_null(Z_contrast) >= 1.0`.
+///
+/// For ~2,400 background `(i, j)` windows across `[min_d ..= max_d]`, computes the exact
+/// two-sample contrast between the PSF-weighted sum `S_in` and its disjoint outer ring `S_ring`
+/// (`r_max < L1 <= r_max + 2`). Any flat local TAD/compartment multiplier `alpha` cancels identically
+/// (`E[S_in - (mu_in / mu_ring) * S_ring] = 0`), while true 3D spatial correlation across neighboring
+/// pixels inflates `Var(Z_contrast) = tau_spatial` cleanly!
+fn estimate_psf_spatial_inflation(
+    mat: &BandMatrix,
+    mask: &BinMask,
+    model: &Model1D,
+    sv_mask: &SvMask,
+    min_d: usize,
+    max_d: usize,
+    cfg: &DeconvolveConfig,
+) -> f64 {
+    let valid_bins: Vec<usize> = (0..mat.n_bins)
+        .filter(|&i| mask.valid[i] && model.v[i] > 0.0)
+        .collect();
+    if valid_bins.len() < 32 || max_d <= min_d {
+        return 1.0;
+    }
+
+    let n_rows_target = 160usize.min(valid_bins.len());
+    let row_step = (valid_bins.len() / n_rows_target).max(1);
+    let n_d_target = 16usize;
+    let d_span = max_d - min_d;
+
+    let mut abs_z: Vec<f64> = Vec::with_capacity(n_rows_target * n_d_target);
+    let mut r_idx = 0usize;
+    while r_idx < valid_bins.len() {
+        let i = valid_bins[r_idx];
+        for di in 0..n_d_target {
+            let frac = (di as f64 + 0.5) / (n_d_target as f64);
+            let d = min_d + ((d_span as f64) * frac * frac).round() as usize;
+            let j = i + d;
+            if d < min_d || d > max_d || j >= mat.n_bins || !mask.valid[j] || model.v[j] <= 0.0 {
+                continue;
+            }
+            if sv_mask.is_flagged(i, j) {
+                continue;
+            }
+            let supp = build_psf_support(i, j, model, &cfg.psf);
+            if supp.is_empty() {
+                continue;
+            }
+            let mut s_in = 0.0;
+            let mut mu_in = 0.0;
+            let mut in_terms: Vec<(f64, f64, f64)> = Vec::with_capacity(supp.len());
+            for e in &supp {
+                let ei = e.i as usize;
+                let ej = e.j as usize;
+                if sv_mask.is_flagged(ei, ej) {
+                    continue;
+                }
+                let emu0 = model.mu_bg_stripe(ei, ej).max(1e-12);
+                let ey = mat.get(ei, ej);
+                s_in += e.psi * ey;
+                mu_in += e.psi * emu0;
+                in_terms.push((e.psi, emu0, model.phi_at(ej - ei)));
+            }
+            if mu_in < 8.0 {
+                continue;
+            }
+
+            // Disjoint outer ring with a 2-bin correlation guard gap (`r_max + 2 < L1 <= r_max + 5`)
+            // so local TAD/compartment shifts cancel identically while single-cell 3D proximity
+            // covariance between `S_in` and `S_ring` vanishes!
+            let s_bp = (d as f64) * (mat.resolution as f64);
+            let r_max = psf_taper_radius_bins(s_bp, mat.resolution, &cfg.psf);
+            let r_gap = r_max + 2;
+            let r_out = r_max + 5;
+            let ri_lo = i.saturating_sub(r_out);
+            let ri_hi = (i + r_out).min(mat.n_bins - 1);
+            let rj_lo = j.saturating_sub(r_out);
+            let rj_hi = (j + r_out).min(mat.n_bins - 1);
+
+            let mut s_ring = 0.0;
+            let mut mu_ring = 0.0;
+            let mut ring_terms: Vec<(f64, f64)> = Vec::new();
+            for ri in ri_lo..=ri_hi {
+                if !mask.valid[ri] || model.v[ri] <= 0.0 {
+                    continue;
+                }
+                let dr = ri.abs_diff(i);
+                let (r_cols, r_cnts) = mat.row_slice(ri);
+                let mut p_idx = r_cols.partition_point(|&c| (c as usize) < rj_lo);
+                for rj in rj_lo..=rj_hi {
+                    let ey = if p_idx < r_cols.len() && (r_cols[p_idx] as usize) == rj {
+                        let v = r_cnts[p_idx] as f64;
+                        p_idx += 1;
+                        v
+                    } else {
+                        0.0
+                    };
+                    if rj <= ri
+                        || rj - ri < model.ignore_diags
+                        || rj - ri > max_d
+                        || !mask.valid[rj]
+                        || model.v[rj] <= 0.0
+                        || sv_mask.is_flagged(ri, rj)
+                    {
+                        continue;
+                    }
+                    let l1 = dr + rj.abs_diff(j);
+                    if l1 <= r_gap || l1 > r_out {
+                        continue;
+                    }
+                    let emu0 = model.mu_bg_stripe(ri, rj);
+                    if emu0 > 1e-12 {
+                        s_ring += ey;
+                        mu_ring += emu0;
+                        ring_terms.push((emu0, model.phi_at(rj - ri)));
+                    }
+                }
+            }
+            if mu_ring < 8.0 {
+                continue;
+            }
+
+            let alpha_hat = ((s_in + s_ring) / (mu_in + mu_ring)).clamp(0.25, 4.0);
+            let ratio = mu_in / mu_ring;
+            let mut var_in = 0.0;
+            for &(psi, m0, phi) in &in_terms {
+                let mu = alpha_hat * m0;
+                var_in += psi * psi * mu * (1.0 + phi * mu);
+            }
+            let mut var_ring = 0.0;
+            for &(m0, phi) in &ring_terms {
+                let mu = alpha_hat * m0;
+                var_ring += mu * (1.0 + phi * mu);
+            }
+            let var_tot = var_in + ratio * ratio * var_ring;
+            if var_tot > 1e-12 {
+                let z_c = (s_in - ratio * s_ring) / var_tot.sqrt();
+                abs_z.push(z_c.abs());
+            }
+        }
+        r_idx += row_step;
+    }
+
+    if abs_z.len() < 40 {
+        return 1.0;
+    }
+    abs_z.sort_unstable_by(|a, b| a.total_cmp(b));
+    let med = abs_z[abs_z.len() / 2];
+    let sigma = (med / 0.674_489_75).clamp(1.0, 3.0);
+    sigma * sigma
+}
+
 /// Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + exact count of non-empty
 /// `d_min × d_min` physical PSF resolution cells (`M_eff`).
 #[allow(clippy::too_many_arguments)]
@@ -475,20 +664,47 @@ fn scan_psf_candidates(
     max_d: usize,
     d_min_cell: usize,
     omp_sep: usize,
+    tau_spatial: f64,
     cfg: &DeconvolveConfig,
 ) -> (Vec<SeedCandidate>, usize) {
+    let inv_sqrt_tau = 1.0 / tau_spatial.max(1.0).sqrt();
     let n = mat.n_bins;
     let res = mat.resolution;
     let n_cell_rows = n.div_ceil(d_min_cell);
 
-    // Parallelize over `d_min_cell`-aligned row strips so counting distinct occupied `(ci, cj)` cells
-    // is exact with zero cross-thread synchronization!
-    let strip_results: Vec<(Vec<SeedCandidate>, usize)> = (0..n_cell_rows)
+    // Unconditional geometric resolution-invariant `M_eff`: count valid physical `d_min_cell × d_min_cell`
+    // cells across `[min_d ..= max_d]` regardless of whether a cell has zero or nonzero counts!
+    let mut cell_valid = vec![0usize; n_cell_rows];
+    for (ci, slot) in cell_valid.iter_mut().enumerate() {
+        let r_start = ci * d_min_cell;
+        let r_end = ((ci + 1) * d_min_cell).min(n);
+        if (r_start..r_end).any(|i| mask.valid[i] && model.v[i] > 0.0) {
+            *slot = 1;
+        }
+    }
+    let mut cell_pref = vec![0usize; n_cell_rows + 1];
+    for ci in 0..n_cell_rows {
+        cell_pref[ci + 1] = cell_pref[ci] + cell_valid[ci];
+    }
+    let min_dc = (min_d / d_min_cell).max(1);
+    let max_dc = max_d.div_ceil(d_min_cell);
+    let mut m_eff = 0usize;
+    for (ci, &valid_c) in cell_valid.iter().enumerate() {
+        if valid_c == 0 {
+            continue;
+        }
+        let j_lo = (ci + min_dc).min(n_cell_rows);
+        let j_hi = (ci + max_dc + 1).min(n_cell_rows);
+        if j_hi > j_lo {
+            m_eff += cell_pref[j_hi] - cell_pref[j_lo];
+        }
+    }
+
+    let strip_results: Vec<Vec<SeedCandidate>> = (0..n_cell_rows)
         .into_par_iter()
         .map(|ci| {
             let r_start = ci * d_min_cell;
             let r_end = ((ci + 1) * d_min_cell).min(n);
-            let mut occupied_cj: Vec<u32> = Vec::new();
             let mut local_seeds: Vec<SeedCandidate> = Vec::new();
 
             for i in r_start..r_end {
@@ -506,7 +722,6 @@ fn scan_psf_candidates(
                     if !mask.valid[j] || model.v[j] <= 0.0 || sv_mask.is_flagged(i, j) {
                         continue;
                     }
-                    occupied_cj.push((j / d_min_cell) as u32);
 
                     let y = cnt_f32 as f64;
                     let mu0 = model.mu_bg_stripe(i, j).max(1e-12);
@@ -516,13 +731,10 @@ fn scan_psf_candidates(
                     let phi = model.phi_at(d);
                     let var0 = mu0 * (1.0 + phi * mu0);
                     let z_pix = (y - mu0) / var0.sqrt();
-                    // Fast pre-screen skipping lone noise pixels (`y < 2` or `z_pix < 2.5`) before full PSF eval.
                     if z_pix < 2.5 {
                         continue;
                     }
 
-                    // Exact Rouse-bridge matched-filter score `Z_PSF(i, j)` using row-slice scans
-                    // (avoiding per-pixel `mat.get()` binary searches!).
                     let supp = build_psf_support(i, j, model, &cfg.psf);
                     if supp.is_empty() {
                         continue;
@@ -536,6 +748,9 @@ fn scan_psf_candidates(
                     for e in &supp {
                         let ei = e.i as usize;
                         let ej = e.j as usize;
+                        if sv_mask.is_flagged(ei, ej) {
+                            continue;
+                        }
                         if ei != cur_row {
                             cur_row = ei;
                             let sl = mat.row_slice(ei);
@@ -554,9 +769,6 @@ fn scan_psf_candidates(
                         } else {
                             0.0
                         };
-                        if sv_mask.is_flagged(ei, ej) {
-                            continue;
-                        }
                         let emu0 = model.mu_bg_stripe(ei, ej).max(1e-12);
                         let ephi = model.phi_at(ej - ei);
                         let ew = 1.0 / (1.0 + ephi * emu0);
@@ -566,7 +778,7 @@ fn scan_psf_candidates(
                     if info <= 1e-18 {
                         continue;
                     }
-                    let z_psf = score / info.sqrt();
+                    let z_psf = (score / info.sqrt()) * inv_sqrt_tau;
                     if z_psf >= cfg.z_init {
                         let s_bp = (d as f64) * (res as f64);
                         let r_bins = psf_taper_radius_bins(s_bp, res, &cfg.psf);
@@ -580,17 +792,13 @@ fn scan_psf_candidates(
                 }
             }
 
-            occupied_cj.sort_unstable();
-            occupied_cj.dedup();
-            (local_seeds, occupied_cj.len())
+            local_seeds
         })
         .collect();
 
     let mut all_seeds = Vec::new();
-    let mut m_eff = 0usize;
-    for (s, cnt) in strip_results {
+    for s in strip_results {
         all_seeds.extend(s);
-        m_eff += cnt;
     }
 
     // Enforce minimum physical summit separation `omp_sep` via deterministic greedy NMS on `z_psf`
@@ -676,7 +884,8 @@ fn build_overlap_components(seeds: &[SeedCandidate]) -> Vec<Vec<usize>> {
                             continue;
                         }
                         let o = &seeds[other];
-                        let reach = s.r_bins + o.r_bins;
+                        // Include `+ 2` snapping margin so `+-1`-bin shifts can never overlap across components.
+                        let reach = s.r_bins + o.r_bins + 2;
                         if s.a.abs_diff(o.a) <= reach && s.b.abs_diff(o.b) <= reach {
                             union(&mut parent, idx, other);
                         }
@@ -744,23 +953,29 @@ impl ComponentUniverse {
         supp: &[PsfEntry],
         mat: &BandMatrix,
         model: &Model1D,
-    ) -> Vec<usize> {
+        sv_mask: &SvMask,
+    ) -> (Vec<PsfEntry>, Vec<usize>) {
+        let mut clean_supp = Vec::with_capacity(supp.len());
         let mut indices = Vec::with_capacity(supp.len());
-        for e in supp {
+        for &e in supp {
+            let ei = e.i as usize;
+            let ej = e.j as usize;
+            if sv_mask.is_flagged(ei, ej) {
+                continue;
+            }
             let key = (e.i, e.j);
             let idx = *self.map.entry(key).or_insert_with(|| {
                 let id = self.y.len();
-                let ei = e.i as usize;
-                let ej = e.j as usize;
                 self.y.push(mat.get(ei, ej));
                 self.mu0.push(model.mu_bg_stripe(ei, ej).max(1e-12));
                 self.phi.push(model.phi_at(ej - ei));
                 self.tether_mu.push(0.0);
                 id
             });
+            clean_supp.push(e);
             indices.push(idx);
         }
-        indices
+        (clean_supp, indices)
     }
 }
 
@@ -776,8 +991,10 @@ fn solve_component_omp(
     min_d: usize,
     max_d: usize,
     d_min_cell: usize,
+    tau_spatial: f64,
     cfg: &DeconvolveConfig,
 ) -> (Vec<RawLoopCall>, usize) {
+    let inv_sqrt_tau = 1.0 / tau_spatial.max(1.0).sqrt();
     // Sort seeds by descending `z_psf` for greedy OMP proposal.
     let mut ordered = seeds.to_vec();
     ordered.sort_unstable_by(|x, y| {
@@ -827,6 +1044,9 @@ fn solve_component_omp(
                 for e in supp.iter() {
                     let ei = e.i as usize;
                     let ej = e.j as usize;
+                    if sv_mask.is_flagged(ei, ej) {
+                        continue;
+                    }
                     let (y, mu_cur, phi) = if let Some(&pid) = u.map.get(&(e.i, e.j)) {
                         (u.y[pid], u.mu0[pid] + u.tether_mu[pid], u.phi[pid])
                     } else {
@@ -841,14 +1061,14 @@ fn solve_component_omp(
                     info += (w / mu_cur) * e.unit_mu * e.unit_mu;
                 }
                 cand_z[si] = if info > 1e-18 {
-                    score / info.sqrt()
+                    (score / info.sqrt()) * inv_sqrt_tau
                 } else {
                     0.0
                 };
                 dirty[si] = false;
             }
             let z = cand_z[si];
-            if z > best_z {
+            if z >= best_z && (best_si.is_none() || z > best_z) {
                 best_z = z;
                 best_si = Some(si);
             }
@@ -859,13 +1079,13 @@ fn solve_component_omp(
         };
         used[si] = true;
         let cand = ordered[si];
-        let supp = cand_supp[si]
+        let raw_supp = cand_supp[si]
             .take()
             .unwrap_or_else(|| build_psf_support(cand.a, cand.b, model, &cfg.psf));
+        let (supp, pix_idx) = u.register_support(&raw_supp, mat, model, sv_mask);
         if supp.is_empty() {
             continue;
         }
-        let pix_idx = u.register_support(&supp, mat, model);
         let prev_f: Vec<f64> = active.iter().map(|t| t.f).collect();
         active.push(ActiveTether {
             a: cand.a,
@@ -961,6 +1181,7 @@ fn solve_component_omp(
                 let (f_hat, ll_gain) = fit_single_tether_gain(
                     mat,
                     model,
+                    sv_mask,
                     &supp,
                     &u.map,
                     &u.y,
@@ -980,12 +1201,14 @@ fn solve_component_omp(
         if let Some(best_supp) = best_supp_opt
             && best_pos != (cur_a, cur_b)
         {
-            let new_pix = u.register_support(&best_supp, mat, model);
-            active[t_idx].a = best_pos.0;
-            active[t_idx].b = best_pos.1;
-            active[t_idx].f = best_f;
-            active[t_idx].supp = best_supp;
-            active[t_idx].pix_idx = new_pix;
+            let (clean_supp, new_pix) = u.register_support(&best_supp, mat, model, sv_mask);
+            if !clean_supp.is_empty() {
+                active[t_idx].a = best_pos.0;
+                active[t_idx].b = best_pos.1;
+                active[t_idx].f = best_f;
+                active[t_idx].supp = clean_supp;
+                active[t_idx].pix_idx = new_pix;
+            }
         }
         let f_now = active[t_idx].f;
         for (&pid, e) in active[t_idx].pix_idx.iter().zip(active[t_idx].supp.iter()) {
@@ -996,19 +1219,125 @@ fn solve_component_omp(
     // Final joint active-set polish after coordinate snapping.
     fit_active_tethers_nb(&mut active, &u.y, &u.mu0, &u.phi, &mut u.tether_mu, 8);
 
-    // Prune zero-amplitude tethers.
-    active.retain(|t| t.f > 1e-8);
+    // Prune zero-amplitude tethers cleanly (subtracting tiny residuals from `u.tether_mu`).
+    active.retain(|t| {
+        if t.f > 1e-8 {
+            true
+        } else {
+            for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
+                u.tether_mu[pid] = (u.tether_mu[pid] - t.f * e.unit_mu).max(0.0);
+            }
+            false
+        }
+    });
     if active.is_empty() {
         return (Vec::new(), 0);
     }
 
+    // --- Pre-LRT 1-Bin Technical Spike Detection & Pixel Excision ---
+    // Detect unphysical 1-bin spikes BEFORE final pedestal/LRT and mask those spike pixels
+    // (`u.y[pid] = u.mu0[pid]`) + re-polish remaining tethers so a rejected spike's OMP residual
+    // can NEVER generate a distance-3 halo ghost loop on a neighboring pixel!
+    let mut spikes_rejected = 0usize;
+    if cfg.filter_spikes {
+        let mut is_spike = vec![false; active.len()];
+        let mut spike_pids: Vec<usize> = Vec::new();
+        for (ti, t) in active.iter().enumerate() {
+            let a = t.a;
+            let b = t.b;
+            let f_hat = t.f;
+            let mut ll_fc = 0.0;
+            let mut ll_nc = 0.0;
+            let mut ll_fh = 0.0;
+            let mut ll_nh = 0.0;
+            let mut halo_obs = 0.0;
+            let mut halo_mu0_bg = 0.0;
+            let mut halo_mu_null = 0.0;
+            let mut halo_mu_tether = 0.0;
+            let mut halo_var_full = 0.0;
+            let mut halo_phi_w = 0.0;
+            let mut center_pid = None;
+            for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
+                let y = u.y[pid];
+                let phi = u.phi[pid];
+                let mu_full = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
+                let t_contrib = f_hat * e.unit_mu;
+                let mu_null = (mu_full - t_contrib).max(1e-12);
+                let ll_f = nb_loglik_kernel(y, mu_full, phi);
+                let ll_n = nb_loglik_kernel(y, mu_null, phi);
+                if e.i as usize == a && e.j as usize == b {
+                    ll_fc += ll_f;
+                    ll_nc += ll_n;
+                    center_pid = Some(pid);
+                } else {
+                    ll_fh += ll_f;
+                    ll_nh += ll_n;
+                    halo_obs += y;
+                    halo_mu0_bg += u.mu0[pid];
+                    halo_mu_null += mu_null;
+                    halo_mu_tether += t_contrib;
+                    halo_var_full += mu_full * (1.0 + phi * mu_full);
+                    halo_phi_w += phi * mu_full;
+                }
+            }
+            let lrt = (2.0 * (ll_fc - ll_nc) + 2.0 * (ll_fh - ll_nh)).max(0.0);
+            let halo_frac = if lrt > 0.0 { 2.0 * (ll_fh - ll_nh) / lrt } else { 1.0 };
+            let halo_bg_excess = halo_obs - halo_mu0_bg;
+            if lrt > 0.0
+                && halo_frac < 0.1
+                && halo_mu_tether >= 3.0
+                && halo_bg_excess < 0.25 * halo_mu_tether
+            {
+                let halo_mu_full = halo_mu_null + halo_mu_tether;
+                let z_deficit = (halo_mu_full - halo_obs) / halo_var_full.max(1e-12).sqrt();
+                let avg_phi = halo_phi_w / halo_mu_full.max(1e-12);
+                let p_zero_nb = if halo_obs <= 0.5 {
+                    (-(halo_mu_full / (1.0 + avg_phi * halo_mu_full))).exp()
+                } else {
+                    1.0
+                };
+                if norm_sf(z_deficit) < 0.01 || p_zero_nb < 0.01 {
+                    is_spike[ti] = true;
+                    spikes_rejected += 1;
+                    if let Some(cp) = center_pid {
+                        spike_pids.push(cp);
+                    }
+                }
+            }
+        }
+        if spikes_rejected > 0 {
+            for cp in spike_pids {
+                u.y[cp] = u.mu0[cp];
+            }
+            let mut clean = Vec::with_capacity(active.len());
+            for (ti, t) in active.into_iter().enumerate() {
+                if !is_spike[ti] {
+                    clean.push(t);
+                }
+            }
+            active = clean;
+            if active.is_empty() {
+                return (Vec::new(), spikes_rejected);
+            }
+            u.tether_mu.fill(0.0);
+            for t in &active {
+                for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
+                    u.tether_mu[pid] += t.f * e.unit_mu;
+                }
+            }
+            fit_active_tethers_nb(&mut active, &u.y, &u.mu0, &u.phi, &mut u.tether_mu, 8);
+            active.retain(|t| t.f > 1e-8);
+            if active.is_empty() {
+                return (Vec::new(), spikes_rejected);
+            }
+        }
+    }
+
     // --- Per-Tether 8-Octant Local Pedestal `alpha_loc(a, b) >= 1.0` ---
     // Groups the local outer ring (`r_max < L1 <= r_max + r_ring`) around each active tether into
-    // 8 angular octants and pools the lower 5 of 8 octants (`Y / mu0`):
-    // - Immune to 1–3 neighboring clustered E-P loops (even a full horizontal+vertical checkerboard cross!)
-    //   and immune to single-pixel Poisson shot noise (each octant pools multiple pixels).
-    // - Completely absorbs unmodeled flat 15–50 kb compartment / sub-TAD sheets and broad peak shoulders
-    //   that otherwise tile a flat elevated patch with dozens of fake focal tethers!
+    // 8 angular octants, subtracting already-deconvolved neighboring tethers `u.tether_mu` so dense
+    // clustered E-P hubs do not self-mask, and pools the lower 5 of 8 octants to absorb flat 15–50 kb
+    // unmodeled compartment/sub-TAD sheets!
     let r_ring = (3_000u64.div_ceil(mat.resolution.max(1)) as usize).clamp(2, 5);
     let compute_alpha_loc = |a: usize, b: usize| -> f64 {
         let s_bp = ((b - a) as f64) * (mat.resolution as f64);
@@ -1030,7 +1359,7 @@ fn solve_component_omp(
             let (r_cols, r_cnts) = mat.row_slice(ri);
             let mut p_idx = r_cols.partition_point(|&c| (c as usize) < j_lo);
             for rj in j_lo..=j_hi {
-                let y = if p_idx < r_cols.len() && (r_cols[p_idx] as usize) == rj {
+                let raw_y = if p_idx < r_cols.len() && (r_cols[p_idx] as usize) == rj {
                     let v = r_cnts[p_idx] as f64;
                     p_idx += 1;
                     v
@@ -1042,6 +1371,7 @@ fn solve_component_omp(
                     || rj - ri > max_d
                     || !mask.valid[rj]
                     || model.v[rj] <= 0.0
+                    || sv_mask.is_flagged(ri, rj)
                 {
                     continue;
                 }
@@ -1054,6 +1384,13 @@ fn solve_component_omp(
                 if m0 <= 1e-12 {
                     continue;
                 }
+                // Use spike-excised `u.y` if registered (without subtracting flat-sheet tiled tethers,
+                // because lower 5 of 8 octants already ignore up to 3 neighbor E-P dots).
+                let y = if let Some(&pid) = u.map.get(&(ri as u32, rj as u32)) {
+                    u.y[pid]
+                } else {
+                    raw_y
+                };
                 let oct = match (di >= 0, dj >= 0, dr >= dj.unsigned_abs()) {
                     (true, true, true) => 0,
                     (true, true, false) => 1,
@@ -1079,7 +1416,6 @@ fn solve_component_omp(
             return 1.0;
         }
         octs.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
-        // Pool the lower 5 of 8 angular octants (immune to up to 3 neighbor E-P dots / checkerboard rays!).
         let keep = ((octs.len() * 5).div_ceil(8)).min(octs.len());
         let mut r_obs = 0.0;
         let mut r_mu = 0.0;
@@ -1094,13 +1430,15 @@ fn solve_component_omp(
         }
     };
 
-    // Screen out flat-sheet / shoulder tethers whose summit fails local contrast against `alpha_loc`,
-    // then re-polish surviving tethers cleanly against their local pedestal-adjusted background!
-    let mut alphas: Vec<f64> = Vec::with_capacity(active.len());
-    let mut kept_active: Vec<ActiveTether> = Vec::with_capacity(active.len());
+    let n_before_screen = active.len();
+    let mut alphas: Vec<f64> = Vec::with_capacity(n_before_screen);
+    let mut kept_active: Vec<ActiveTether> = Vec::with_capacity(n_before_screen);
     for t in active {
         let a_loc = compute_alpha_loc(t.a, t.b);
-        let s_obs = mat.get(t.a, t.b);
+        let s_obs = u
+            .map
+            .get(&(t.a as u32, t.b as u32))
+            .map_or_else(|| mat.get(t.a, t.b), |&pid| u.y[pid]);
         let s_mu0 = (a_loc * model.mu_bg_stripe(t.a, t.b)).max(1e-12);
         if s_obs >= cfg.min_summit_fold * s_mu0 {
             alphas.push(a_loc);
@@ -1108,7 +1446,7 @@ fn solve_component_omp(
         }
     }
     if kept_active.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), spikes_rejected);
     }
 
     // Apply per-pixel local pedestal `alpha_pix` (weighted by covering surviving tethers) and re-polish.
@@ -1130,8 +1468,7 @@ fn solve_component_omp(
             }
         }
     }
-    // Reset `tether_mu` cleanly to match surviving tethers only, then re-polish jointly.
-    if any_pedestal || kept_active.len() < alphas.capacity() {
+    if any_pedestal || kept_active.len() < n_before_screen {
         u.tether_mu.fill(0.0);
         for t in &kept_active {
             for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
@@ -1141,89 +1478,194 @@ fn solve_component_omp(
         fit_active_tethers_nb(&mut kept_active, &u.y, &u.mu0, &u.phi, &mut u.tether_mu, 8);
     }
 
-    let active_pairs: Vec<(ActiveTether, f64)> = kept_active
+    let mut active_final: Vec<ActiveTether> = kept_active
         .into_iter()
-        .zip(alphas)
-        .filter(|(t, _)| t.f > 1e-8)
+        .filter(|t| {
+            if t.f > 1e-8 {
+                true
+            } else {
+                for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
+                    u.tether_mu[pid] = (u.tether_mu[pid] - t.f * e.unit_mu).max(0.0);
+                }
+                false
+            }
+        })
         .collect();
-    if active_pairs.is_empty() {
-        return (Vec::new(), 0);
+    if active_final.is_empty() {
+        return (Vec::new(), spikes_rejected);
     }
 
-    // --- Leave-One-Tether-Out Conditional LRT + Deviance-Split Halo-Spike Filter ---
-    let comp_size = active_pairs.len();
+    // --- True Profile Leave-One-Tether-Out Conditional LRT ---
+    // For multi-tether components, temporarily fix `f_t = 0` and re-optimize overlapping neighbor
+    // tethers `f_{-ab}` under H0 so shoulder satellites cannot inflate LRT via frozen nuisances!
+    let comp_size = active_final.len();
+    let radii: Vec<usize> = active_final
+        .iter()
+        .map(|t| {
+            let s_bp = ((t.b - t.a) as f64) * (mat.resolution as f64);
+            psf_taper_radius_bins(s_bp, mat.resolution, &cfg.psf)
+        })
+        .collect();
     let mut out = Vec::new();
-    let mut spikes_rejected = 0usize;
 
-    for (t, a_loc) in &active_pairs {
-        let a = t.a;
-        let b = t.b;
-        let f_hat = t.f;
-        let summit_obs = mat.get(a, b);
-        let summit_mu0 = (*a_loc * model.mu_bg_stripe(a, b)).max(1e-12);
+    for idx in 0..comp_size {
+        let a = active_final[idx].a;
+        let b = active_final[idx].b;
+        let f_hat = active_final[idx].f;
+        let summit_pid = u.map.get(&(a as u32, b as u32)).copied();
+        let summit_obs = summit_pid.map_or_else(|| mat.get(a, b), |pid| u.y[pid]);
+        let summit_mu0 = summit_pid
+            .map_or_else(|| model.mu_bg_stripe(a, b), |pid| u.mu0[pid])
+            .max(1e-12);
         if summit_obs < cfg.min_summit_fold * summit_mu0 {
             continue;
         }
 
-        let mut ll_full_center = 0.0;
-        let mut ll_null_center = 0.0;
-        let mut ll_full_halo = 0.0;
-        let mut ll_null_halo = 0.0;
-        let mut support_obs = 0.0;
-        let mut support_mu_null = 0.0;
-        let mut halo_obs = 0.0;
-        let mut halo_mu0_bg = 0.0;
-        let mut halo_mu_null = 0.0;
-        let mut halo_mu_tether = 0.0;
-        let mut halo_var_full = 0.0;
-
-        let mut sp_w = Vec::with_capacity(t.supp.len());
-        let mut sp_mu = Vec::with_capacity(t.supp.len());
-        let mut sp_phi = Vec::with_capacity(t.supp.len());
-        let mut s_obs = 0.0;
-
-        for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
-            let y = u.y[pid];
-            let phi = u.phi[pid];
-            let mu_full = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
-            let t_contrib = f_hat * e.unit_mu;
-            let mu_null = (mu_full - t_contrib).max(1e-12);
-
-            let ll_f = nb_loglik_kernel(y, mu_full, phi);
-            let ll_n = nb_loglik_kernel(y, mu_null, phi);
-            support_obs += y;
-            support_mu_null += mu_null;
-
-            if e.i as usize == a && e.j as usize == b {
-                ll_full_center += ll_f;
-                ll_null_center += ll_n;
-            } else {
-                ll_full_halo += ll_f;
-                ll_null_halo += ll_n;
-                halo_obs += y;
-                halo_mu0_bg += u.mu0[pid];
-                halo_mu_null += mu_null;
-                halo_mu_tether += t_contrib;
-                halo_var_full += mu_full * (1.0 + phi * mu_full);
+        // Find overlapping neighbors for true profile H0 re-optimization.
+        let r_idx = radii[idx];
+        let mut nb_ids: Vec<usize> = Vec::new();
+        if comp_size > 1 {
+            for (k, other) in active_final.iter().enumerate() {
+                if k != idx
+                    && other.a.abs_diff(a) <= r_idx + radii[k]
+                    && other.b.abs_diff(b) <= r_idx + radii[k]
+                {
+                    nb_ids.push(k);
+                }
             }
-
-            sp_w.push(e.psi);
-            sp_mu.push(mu_null);
-            sp_phi.push(phi);
-            s_obs += e.psi * y;
         }
 
-        let delta_center = 2.0 * (ll_full_center - ll_null_center);
-        let delta_halo = 2.0 * (ll_full_halo - ll_null_halo);
-        let lrt = (delta_center + delta_halo).max(0.0);
+        // Record full log-likelihood over union of `idx` + overlapping neighbors' support pixels.
+        let mut eval_pids: Vec<usize> = active_final[idx].pix_idx.clone();
+        for &nb in &nb_ids {
+            eval_pids.extend_from_slice(&active_final[nb].pix_idx);
+        }
+        eval_pids.sort_unstable();
+        eval_pids.dedup();
+
+        let mut ll_full_total = 0.0;
+        let mut ll_full_center = 0.0;
+        let mut ll_full_halo = 0.0;
+        let mut support_obs = 0.0;
+        let mut halo_obs = 0.0;
+        let mut halo_mu0_bg = 0.0;
+        let mut halo_mu_tether = 0.0;
+        let mut halo_var_full = 0.0;
+        for &pid in &eval_pids {
+            let mu_f = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
+            ll_full_total += nb_loglik_kernel(u.y[pid], mu_f, u.phi[pid]);
+        }
+        for (&pid, e) in active_final[idx].pix_idx.iter().zip(active_final[idx].supp.iter()) {
+            let y = u.y[pid];
+            let phi = u.phi[pid];
+            let mu_f = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
+            let ll_f = nb_loglik_kernel(y, mu_f, phi);
+            support_obs += y;
+            if e.i as usize == a && e.j as usize == b {
+                ll_full_center += ll_f;
+            } else {
+                ll_full_halo += ll_f;
+                halo_obs += y;
+                halo_mu0_bg += u.mu0[pid];
+                halo_mu_tether += f_hat * e.unit_mu;
+                halo_var_full += mu_f * (1.0 + phi * mu_f);
+            }
+        }
+
+        // Set `f[idx] = 0` and profile-refit overlapping neighbors `nb_ids`.
+        for (&pid, e) in active_final[idx].pix_idx.iter().zip(active_final[idx].supp.iter()) {
+            u.tether_mu[pid] = (u.tether_mu[pid] - f_hat * e.unit_mu).max(0.0);
+        }
+        let saved_nb_f: Vec<f64> = nb_ids.iter().map(|&k| active_final[k].f).collect();
+        if !nb_ids.is_empty() {
+            for _ in 0..4 {
+                for &k in &nb_ids {
+                    let old_f = active_final[k].f;
+                    let mut g = 0.0;
+                    let mut h = 0.0;
+                    for (&pid, e) in active_final[k].pix_idx.iter().zip(active_final[k].supp.iter()) {
+                        let mu = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
+                        let w = 1.0 / (1.0 + u.phi[pid] * mu);
+                        g += ((u.y[pid] - mu) / mu) * w * e.unit_mu;
+                        h += (w / mu) * e.unit_mu * e.unit_mu;
+                    }
+                    if h <= 1e-18 {
+                        continue;
+                    }
+                    let step = (g / h).clamp(-10.0 * old_f.max(1.0), 50.0);
+                    let new_f = (old_f + 0.85 * step).max(0.0);
+                    let df = new_f - old_f;
+                    if df.abs() > 0.0 {
+                        active_final[k].f = new_f;
+                        for (&pid, e) in active_final[k].pix_idx.iter().zip(active_final[k].supp.iter()) {
+                            u.tether_mu[pid] = (u.tether_mu[pid] + df * e.unit_mu).max(0.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ll_null_total = 0.0;
+        for &pid in &eval_pids {
+            let mu_n = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
+            ll_null_total += nb_loglik_kernel(u.y[pid], mu_n, u.phi[pid]);
+        }
+
+        let mut ll_null_center = 0.0;
+        let mut ll_null_halo = 0.0;
+        let mut support_mu_null = 0.0;
+        let mut halo_mu_null = 0.0;
+        let mut sp_w = Vec::with_capacity(active_final[idx].supp.len());
+        let mut sp_mu = Vec::with_capacity(active_final[idx].supp.len());
+        let mut sp_phi = Vec::with_capacity(active_final[idx].supp.len());
+        let mut s_obs = 0.0;
+
+        for (&pid, e) in active_final[idx].pix_idx.iter().zip(active_final[idx].supp.iter()) {
+            let y = u.y[pid];
+            let phi = u.phi[pid];
+            let mu_null = (u.mu0[pid] + u.tether_mu[pid]).max(1e-12);
+            let ll_n = nb_loglik_kernel(y, mu_null, phi);
+            support_mu_null += mu_null;
+            if e.i as usize == a && e.j as usize == b {
+                ll_null_center += ll_n;
+            } else {
+                ll_null_halo += ll_n;
+                halo_mu_null += mu_null;
+            }
+            // Exact NB score weight `c_ij = unit_mu / (mu_null * (1 + phi * mu_null))` (zero across CTCF barriers!).
+            let c_score = e.unit_mu / (mu_null * (1.0 + phi * mu_null));
+            if c_score > 0.0 {
+                sp_w.push(c_score);
+                sp_mu.push(mu_null);
+                sp_phi.push(phi);
+                s_obs += c_score * y;
+            }
+        }
+
+        // Restore `u.tether_mu` and neighbor `f` cleanly.
+        for (&k, &old_f) in nb_ids.iter().zip(saved_nb_f.iter()) {
+            let df = old_f - active_final[k].f;
+            if df.abs() > 0.0 {
+                active_final[k].f = old_f;
+                for (&pid, e) in active_final[k].pix_idx.iter().zip(active_final[k].supp.iter()) {
+                    u.tether_mu[pid] = (u.tether_mu[pid] + df * e.unit_mu).max(0.0);
+                }
+            }
+        }
+        for (&pid, e) in active_final[idx].pix_idx.iter().zip(active_final[idx].supp.iter()) {
+            u.tether_mu[pid] += f_hat * e.unit_mu;
+        }
+
+        let lrt = (2.0 * (ll_full_total - ll_null_total)).max(0.0);
         if lrt <= 0.0 {
             continue;
         }
+        let delta_halo = 2.0 * (ll_full_halo - ll_null_halo);
+        let delta_center = 2.0 * (ll_full_center - ll_null_center);
+        let denom_h = (delta_center + delta_halo).max(lrt).max(1e-12);
+        let halo_frac = delta_halo / denom_h;
 
-        // Exact deviance-split polymer halo-consistency 1-bin technical spike filter!
-        // Checks both conditional deviance split AND absence of real halo excess over 1D background `mu0`
-        // so clustered E-P tethers with overlapping halos are never misclassified as 1-bin spikes.
-        let halo_frac = delta_halo / lrt;
+        // Post-pedestal spike safety check (in case pedestal raised `mu0` exposing a residual 1-bin spike).
         let halo_bg_excess = halo_obs - halo_mu0_bg;
         if cfg.filter_spikes
             && halo_frac < 0.1
@@ -1232,20 +1674,23 @@ fn solve_component_omp(
         {
             let halo_mu_full = halo_mu_null + halo_mu_tether;
             let z_deficit = (halo_mu_full - halo_obs) / halo_var_full.max(1e-12).sqrt();
-            let p_halo_deficit = norm_sf(z_deficit);
-            if p_halo_deficit < 0.01 {
+            if norm_sf(z_deficit) < 0.01 {
                 spikes_rejected += 1;
                 continue;
             }
         }
 
-        // Calibrated conditional p-value:
-        // - `sum mu_null >= 15`: boundary `0.5 * chi2_1` with local Šidák snapping adjustment (`k = 9`).
-        // - `sum mu_null < 15`: deterministic Lugannani–Rice NB-sum saddlepoint tail (with Šidák `k = 9`).
+        // Spatial-correlation Genomic-Control calibrated LRT (`lrt / tau_spatial`).
+        let lrt_cal = lrt / tau_spatial.max(1.0);
         let p_raw = if support_mu_null >= 15.0 {
-            half_chi2_sf(lrt)
+            half_chi2_sf(lrt_cal)
         } else {
-            nb_weighted_sum_saddlepoint_sf(&sp_w, &sp_mu, &sp_phi, s_obs)
+            let p_sp = nb_weighted_sum_saddlepoint_sf(&sp_w, &sp_mu, &sp_phi, s_obs);
+            if tau_spatial > 1.05 {
+                p_sp.max(half_chi2_sf(lrt_cal))
+            } else {
+                p_sp
+            }
         };
         let p_cal = sidak_adjust(p_raw, 9);
 
@@ -1257,7 +1702,7 @@ fn solve_component_omp(
             support_obs,
             support_mu_null,
             rel_occupancy: f_hat,
-            lrt,
+            lrt: lrt_cal,
             p_value: p_cal,
             halo_deviance_frac: halo_frac,
             component_tethers: comp_size,
@@ -1291,7 +1736,8 @@ fn fit_active_tethers_nb(
             if h <= 1e-18 {
                 continue;
             }
-            let step = (g / h).clamp(-old_f, 50.0);
+            // Project to `f >= 0` AFTER damping so `f == 0.0` is reachable in 1–2 steps!
+            let step = (g / h).clamp(-10.0 * old_f.max(1.0), 50.0);
             let new_f = (old_f + 0.85 * step).max(0.0);
             let df = new_f - old_f;
             if df.abs() > 0.0 {
@@ -1313,6 +1759,7 @@ fn fit_active_tethers_nb(
 fn fit_single_tether_gain(
     mat: &BandMatrix,
     model: &Model1D,
+    sv_mask: &SvMask,
     supp: &[PsfEntry],
     pix_map: &HashMap<(u32, u32), usize>,
     pix_y: &[f64],
@@ -1322,11 +1769,14 @@ fn fit_single_tether_gain(
 ) -> (f64, f64) {
     let mut vals = Vec::with_capacity(supp.len());
     for e in supp {
+        let ei = e.i as usize;
+        let ej = e.j as usize;
+        if sv_mask.is_flagged(ei, ej) {
+            continue;
+        }
         let (y, mu_base, phi) = if let Some(&pid) = pix_map.get(&(e.i, e.j)) {
             (pix_y[pid], (pix_mu0[pid] + pix_tether_mu[pid]).max(1e-12), pix_phi[pid])
         } else {
-            let ei = e.i as usize;
-            let ej = e.j as usize;
             (mat.get(ei, ej), model.mu_bg_stripe(ei, ej).max(1e-12), model.phi_at(ej - ei))
         };
         vals.push((y, mu_base, phi, e.unit_mu));
@@ -1345,7 +1795,8 @@ fn fit_single_tether_gain(
         if h <= 1e-18 {
             break;
         }
-        f = (f + 0.85 * (g / h)).max(0.0);
+        let step = (g / h).clamp(-10.0 * f.max(1.0), 25.0);
+        f = (f + 0.85 * step).max(0.0);
     }
 
     let mut ll_gain = 0.0;
@@ -1355,8 +1806,8 @@ fn fit_single_tether_gain(
     (f, ll_gain)
 }
 
-/// Calibrate global extrusion-corner attribution scalars `(kappa_bb, kappa_sb)` via non-negative
-/// 2×2 regression on significant loops that sit at convergent barriers / stripes.
+/// Calibrate global extrusion-corner attribution scalars `(kappa_bb, kappa_sb)` via exact
+/// active-set 2×2 NNLS on significant loops sitting at convergent barriers / stripes.
 fn calibrate_extrusion_attribution(
     calls: &[RawLoopCall],
     q_vals: &[f64],
@@ -1370,6 +1821,11 @@ fn calibrate_extrusion_attribution(
     let mut b2 = 0.0;
     let mut n_ext = 0usize;
 
+    let w_bar = (3_000u64 / model.resolution.max(1)).clamp(1, 15) as usize;
+    let d_ref = ((10_000u64 / model.resolution.max(1)) as usize).clamp(1, model.max_dist_bins);
+    let p_ref = model.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
+    let st_scale = (d_ref as f64).powf(-model.beta_st) / p_ref;
+
     for (call, &q) in calls.iter().zip(q_vals.iter()) {
         if q > fdr {
             continue;
@@ -1379,7 +1835,6 @@ fn calibrate_extrusion_attribution(
         if b <= a || b >= model.n_bins {
             continue;
         }
-        let w_bar = (3_000u64 / model.resolution.max(1)).clamp(1, 3) as usize;
         let la_lo = a.saturating_sub(w_bar);
         let la_hi = (a + 1).min(model.tau_left.len());
         let tau_a_l: f64 = model.tau_left[la_lo..la_hi].iter().sum();
@@ -1402,18 +1857,17 @@ fn calibrate_extrusion_attribution(
             .copied()
             .fold(0.0f64, f64::max);
 
-        let d_ref = ((10_000u64 / model.resolution.max(1)) as usize).clamp(1, model.max_dist_bins);
-        let p_ref = model.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
-        let p_a_sr = 1.0 - (-(ga_r / p_ref)).exp();
-        let p_b_sl = 1.0 - (-(gb_l / p_ref)).exp();
+        let p_a_sr = 1.0 - (-(ga_r * st_scale)).exp();
+        let p_b_sl = 1.0 - (-(gb_l * st_scale)).exp();
 
-        let int_lo = (a + w_bar).min(b);
-        let int_hi = b.saturating_sub(w_bar).max(int_lo);
+        let int_lo = la_hi.min(b);
+        let int_hi = rb_lo.max(int_lo);
         let interior = -0.5
             * ((model.prefix_tr[int_hi] - model.prefix_tr[int_lo])
                 + (model.prefix_tl[int_hi] - model.prefix_tl[int_lo]));
-        let d = (b - a) as f64;
-        let decay = interior.exp() * d.powf(-model.beta_ap) * (-d / model.lambda_bins).exp();
+        let d_bins = (b - a) as f64;
+        let d_kb = (d_bins * (model.resolution.max(1) as f64) / 1_000.0).max(1.0);
+        let decay = interior.exp() * d_kb.powf(-model.beta_ap) * (-d_bins / model.lambda_bins).exp();
 
         let x1 = p_a_left * p_b_right * decay;
         let x2 = (p_a_sr * p_b_sl + 0.5 * (p_a_sr * p_b_right + p_a_left * p_b_sl)) * decay;
@@ -1429,24 +1883,49 @@ fn calibrate_extrusion_attribution(
     }
 
     if n_ext < 3 {
+        model.kappa_bb = 0.0;
+        model.kappa_sb = 0.0;
         return;
     }
+
+    // Exact active-set 2×2 NNLS: evaluate all feasible non-negative candidates and pick global minimum
+    // of `0.5 * (a11*k1^2 + 2*a12*k1*k2 + a22*k2^2) - (b1*k1 + b2*k2)`.
+    let obj = |k1: f64, k2: f64| -> f64 {
+        0.5 * (a11 * k1 * k1 + 2.0 * a12 * k1 * k2 + a22 * k2 * k2) - (b1 * k1 + b2 * k2)
+    };
+    let mut best = (0.0f64, 0.0f64);
+    let mut best_val = 0.0f64;
+
     let det = a11 * a22 - a12 * a12;
     if det > 1e-12 {
-        let k1 = ((a22 * b1 - a12 * b2) / det).max(0.0);
-        let k2 = ((a11 * b2 - a12 * b1) / det).max(0.0);
-        // If unconstrained solution hit a boundary, fall back to clean 1D projections.
-        model.kappa_bb = if k1 == 0.0 && b1 > 0.0 && k2 == 0.0 {
-            b1 / a11
-        } else {
-            k1
-        };
-        model.kappa_sb = if k2 == 0.0 && b2 > 0.0 && k1 == 0.0 {
-            b2 / a22
-        } else {
-            k2
-        };
+        let k1 = (a22 * b1 - a12 * b2) / det;
+        let k2 = (a11 * b2 - a12 * b1) / det;
+        if k1 >= 0.0 && k2 >= 0.0 {
+            let v = obj(k1, k2);
+            if v < best_val {
+                best_val = v;
+                best = (k1, k2);
+            }
+        }
     }
+    if b1 > 0.0 {
+        let k1 = b1 / a11;
+        let v = obj(k1, 0.0);
+        if v < best_val {
+            best_val = v;
+            best = (k1, 0.0);
+        }
+    }
+    if b2 > 0.0 {
+        let k2 = b2 / a22;
+        let v = obj(0.0, k2);
+        if v < best_val {
+            best = (0.0, k2);
+        }
+    }
+
+    model.kappa_bb = best.0;
+    model.kappa_sb = best.1;
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ impl Default for PolymerPsfConfig {
             ell0_bp: 1_000.0,
             s_ref_bp: 5_000.0,
             min_r_bins: 2,
-            max_r_bins: 6,
+            max_r_bins: 12,
         }
     }
 }
@@ -170,8 +170,8 @@ pub fn erfc_pos(x: f64) -> f64 {
         let series = 1.0 - inv_2x2 * (1.0 - 3.0 * inv_2x2 * (1.0 - 5.0 * inv_2x2));
         return (-x * x).exp() * series / (std::f64::consts::PI.sqrt() * x);
     }
-    if x < 3.5 {
-        // Exact Taylor series for `erf(x)` (fast convergence for `x < 3.5`, `< 1e-14` error):
+    if x < 2.2 {
+        // Exact Taylor series for `erf(x)` (`x < 2.2` avoids `1 - erf(x)` cancellation, `< 1e-13` rel error):
         // `erf(x) = (2/sqrt(pi)) * exp(-x^2) * sum_{n>=0} (2^n x^{2n+1}) / (1*3*...*(2n+1))`.
         let x2 = x * x;
         let mut term = x;
@@ -212,13 +212,13 @@ pub fn erfc_pos(x: f64) -> f64 {
     }
 }
 
-/// Standard normal upper-tail `P(Z >= z)` for `z >= 0` (accurate down to `~1e-300`).
+/// Standard normal upper-tail `P(Z >= z)` for any real `z` (accurate down to `~1e-300`).
 #[inline]
 pub fn norm_sf(z: f64) -> f64 {
-    if z <= 0.0 {
-        0.5
-    } else {
+    if z >= 0.0 {
         0.5 * erfc_pos(z * std::f64::consts::FRAC_1_SQRT_2)
+    } else {
+        1.0 - 0.5 * erfc_pos((-z) * std::f64::consts::FRAC_1_SQRT_2)
     }
 }
 
@@ -327,28 +327,31 @@ pub fn nb_weighted_sum_saddlepoint_sf(
         Some((k0, k1, k2))
     };
 
-    // Bracket `[lo, hi]` with `K'(lo) <= s_obs <= K'(hi)`.
+    // Bracket `[lo, hi]` with `K'(lo) <= s_obs <= K'(hi)` strictly inside domain `(0, t_max)`.
     let mut lo = 0.0f64;
     let mut hi = if t_max.is_finite() {
         0.5 * t_max
     } else {
-        ((s_obs - mean_s) / var_s).min(1.0)
+        ((s_obs - mean_s) / var_s).clamp(1e-6, 1.0)
     };
+    let mut upper_bound = t_max;
     for _ in 0..80 {
         match eval_cgf(hi) {
             Some((_, k1, _)) if k1 >= s_obs => break,
             Some(_) => {
                 lo = hi;
-                hi = if t_max.is_finite() {
-                    0.5 * (hi + t_max)
+                hi = if upper_bound.is_finite() {
+                    0.5 * (hi + upper_bound)
                 } else {
                     hi * 2.0
                 };
             }
             None => {
-                // Step back inside domain.
-                hi = 0.5 * (lo + hi);
-                break;
+                upper_bound = hi;
+                hi = 0.5 * (lo + upper_bound);
+                if (upper_bound - lo) <= 1e-14 * upper_bound.max(1.0) {
+                    break;
+                }
             }
         }
     }
@@ -399,12 +402,20 @@ pub fn nb_weighted_sum_saddlepoint_sf(
         return norm_sf(z);
     }
 
-    // Lugannani–Rice formula (in deep tail `w > 8`, use cancellation-free asymptotic form `phi(w) / u`).
+    // Lugannani–Rice formula with positive-tail guard against negative overshoot on heterogeneous NB weights.
     let phi_w = (-0.5 * w * w).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    let p_asym = phi_w / u;
+    let p_norm = norm_sf(w);
     let p = if w > 8.0 {
-        phi_w / u
+        p_asym
     } else {
-        norm_sf(w) + phi_w * (1.0 / u - 1.0 / w)
+        let p_lr = p_norm + phi_w * (1.0 / u - 1.0 / w);
+        if p_lr > 0.0 {
+            p_lr
+        } else {
+            // Negative LR overshoot (`u >> w^3`) falls back to the guaranteed-positive tail bound `min(phi/u, Phi(-w))`.
+            p_asym.min(p_norm)
+        }
     };
     p.clamp(1e-308, 1.0)
 }

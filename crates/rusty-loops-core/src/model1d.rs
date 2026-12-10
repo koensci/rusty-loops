@@ -200,7 +200,7 @@ impl Model1D {
         if b <= a || b >= self.n_bins {
             return 0.0;
         }
-        let w_bar = (3_000u64 / self.resolution.max(1)).clamp(1, 3) as usize;
+        let w_bar = (3_000u64 / self.resolution.max(1)).clamp(1, 15) as usize;
         let la_lo = a.saturating_sub(w_bar);
         let la_hi = (a + 1).min(self.tau_left.len());
         let tau_a_l: f64 = self.tau_left[la_lo..la_hi].iter().sum();
@@ -225,25 +225,27 @@ impl Model1D {
             .fold(0.0f64, f64::max);
 
         // Normalize stripe amplitudes into dimensionless `[0, 1]` launch probabilities using `P0(10 kb)`
-        // so convergent stripe-stripe (`R_a × L_b`) and stripe-barrier collisions share the exact same
-        // depth-invariant scale as `p_a_left * p_b_right`!
+        // (scaled by `d_ref^{-beta_st}` so `ga_r * d_ref^{-beta_st} / P0(10 kb)` is resolution-invariant!).
         let d_ref = ((10_000u64 / self.resolution.max(1)) as usize).clamp(1, self.max_dist_bins);
         let p_ref = self.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
-        let p_a_sr = 1.0 - (-(ga_r / p_ref)).exp();
-        let p_b_sl = 1.0 - (-(gb_l / p_ref)).exp();
+        let st_scale = (d_ref as f64).powf(-self.beta_st) / p_ref;
+        let p_a_sr = 1.0 - (-(ga_r * st_scale)).exp();
+        let p_b_sl = 1.0 - (-(gb_l * st_scale)).exp();
 
         let drive = self.kappa_bb * p_a_left * p_b_right
             + self.kappa_sb * (p_a_sr * p_b_sl + 0.5 * (p_a_sr * p_b_right + p_a_left * p_b_sl));
         if drive <= 0.0 {
             return 0.0;
         }
-        let int_lo = (a + w_bar).min(b);
-        let int_hi = b.saturating_sub(w_bar).max(int_lo);
+        // Strictly interior edges `[la_hi .. rb_lo]` with zero dead zone between anchors and interior.
+        let int_lo = la_hi.min(b);
+        let int_hi = rb_lo.max(int_lo);
         let interior = -0.5
             * ((self.prefix_tr[int_hi] - self.prefix_tr[int_lo])
                 + (self.prefix_tl[int_hi] - self.prefix_tl[int_lo]));
-        let d = (b - a) as f64;
-        drive * interior.exp() * d.powf(-self.beta_ap) * (-d / self.lambda_bins).exp()
+        let d_bins = (b - a) as f64;
+        let d_kb = (d_bins * (self.resolution.max(1) as f64) / 1_000.0).max(1.0);
+        drive * interior.exp() * d_kb.powf(-self.beta_ap) * (-d_bins / self.lambda_bins).exp()
     }
 
     /// Total edge barrier vector `tau_left + tau_right`.
@@ -264,26 +266,23 @@ pub fn fit_model_1d(bundle: &ChromBundle, cfg: &Model1DConfig) -> Model1D {
     let n = mat.n_bins;
     let res = mat.resolution;
 
-    // 1. Compute whole-chromosome 200 kb cis compartment eigenvector if available,
-    //    or fall back to a fine-scale 20 kb local capture eigenvector on single-locus RCMC / Capture-C
-    //    so sharp A/B microcompartment boundaries (especially in RAD21-IAA) do not recruit fake barriers!
-    let mut c_fine = if let Some(ref cm) = bundle.coarse_cis {
+    // 1. Compute whole-chromosome 200 kb cis compartment eigenvector if available;
+    //    auto-disable (`c_fine = 0`) on `< 10 Mb` / single-locus captures per Proposal v3.2 so
+    //    local TAD domains are never absorbed into PC1 before Stage 2 barrier fitting!
+    let c_fine = if let Some(ref cm) = bundle.coarse_cis {
         let ev = cm.compute_eigenvector();
         CoarseCisMatrix::prolongate_to_fine(&ev, cm.bin_size_bp, res, n)
     } else {
         vec![0.0; n]
     };
-    if mask.n_valid() <= 6_000 && c_fine.iter().all(|&v| v == 0.0) {
-        c_fine = CoarseCisMatrix::compute_local_capture_eigenvector(mat, &mask.valid, 20_000);
-    }
 
     if n < 8 || mat.nnz() == 0 || mask.n_valid() < 4 {
         return empty_model(n, res, mat.max_dist_bins, mask.ignore_diags, c_fine, cfg);
     }
 
-    // Decide whether to run coarse `5 kb -> fine` multigrid initialization.
-    let factor = if res < cfg.coarse_res_bp && cfg.coarse_res_bp.is_multiple_of(res) {
-        (cfg.coarse_res_bp / res) as usize
+    // Decide whether to run coarse `~5 kb -> fine` multigrid initialization (supports 2 kb, 1 kb, 500 bp, 200 bp).
+    let factor = if res < cfg.coarse_res_bp {
+        (cfg.coarse_res_bp / res.max(1)).max(1) as usize
     } else {
         1
     };
@@ -478,10 +477,11 @@ fn fit_single_scale(
         refine_eta(mat, mask, &mut m);
     }
 
-    // --- Stage 3: Directional Extrusion Stripes `(gamma_right, gamma_left)` + Polarity Split ---
+    // --- Stage 3: Directional Extrusion Stripes `(gamma_right, gamma_left)` + Processivity `lambda` + Polarity Split ---
     // Always scans all valid bins (including short `3–150 kb` promoter/sub-TAD stripes on fine grid!).
-    fit_directional_stripes(mat, mask, &mut m, cfg);
-    refine_barrier_polarity(mat, mask, &mut m, cfg);
+    let flanks = fit_directional_stripes(mat, mask, &mut m, cfg);
+    estimate_lambda_from_stripes(mat, mask, &mut m);
+    refine_barrier_polarity(mask, &mut m, &flanks);
 
     // Final model-conditioned damped NB-Sinkhorn sweep (conditional on `M_bg + M_stripe` so hubs/stripes
     // do not depress `v_i`) + fresh fine-grid `phi(s)` calibration.
@@ -571,16 +571,17 @@ fn estimate_p0_and_dp1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, d_shor
 
     // Exact diagonal denominator `sum_i v_i v_{i+d} B_bg(i, i+d)` and compartment-moment denominators
     // so `P0(s)` represents the true un-insulated intra-TAD polymer baseline!
-    // Uses deterministic striding on long diagonals (`d > 20`, `n > 40_000`) and skips `exp()` when
-    // no barriers are active yet (`has_barriers == false`).
+    // Only strides on large whole-chromosome masks (`n_valid > 40_000`) and skips `exp()` when
+    // no barriers are active yet.
     let has_barriers = m.prefix_t.last().copied().unwrap_or(0.0) > 0.0;
+    let use_stride = mask.n_valid() > 40_000;
     let denoms: Vec<(f64, f64, f64)> = (0..=max_d)
         .into_par_iter()
         .map(|d| {
             if d == 0 || d >= n {
                 return (0.0, 0.0, 0.0);
             }
-            let step = if n > 40_000 && d > 20 { 4usize } else { 1usize };
+            let step = if use_stride && d > 20 { 4usize } else { 1usize };
             let scale = step as f64;
             let mut dv = 0.0f64;
             let mut dvc = 0.0f64;
@@ -635,7 +636,8 @@ fn estimate_p0_and_dp1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, d_shor
         }
     }
 
-    // Keep exact unconstrained diagonals for `d <= d_short`, and log-space smooth `d > d_short`.
+    // Keep exact unconstrained diagonals for `d <= d_short`, and log-space smooth `d > d_short`
+    // with symmetric centering (`lo = d - half_w`, avoiding a one-sided cliff at `d_short + 1`).
     m.p0[0] = 0.0;
     m.dp1[0] = 0.0;
     for d in 1..=max_d {
@@ -643,7 +645,7 @@ fn estimate_p0_and_dp1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, d_shor
             m.p0[d] = raw_p0[d].max(1e-12);
         } else {
             let half_w = ((d as f64) * 0.08).round() as usize;
-            let lo = d.saturating_sub(half_w).max(d_short + 1);
+            let lo = d.saturating_sub(half_w).max(1);
             let hi = (d + half_w).min(max_d);
             let mut sum_ln = 0.0f64;
             let mut cnt = 0usize;
@@ -672,19 +674,26 @@ fn estimate_p0_and_dp1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, d_shor
             let s: f64 = raw_rel_dp1[lo..=hi].iter().sum();
             *slot = (s / ((hi - lo + 1) as f64)).clamp(-0.75, 0.75);
         }
-        // Hard orthogonality gauge constraint: `sum_{d >= ignore_d} w(d) * (dP1(d)/P0(d)) = 0`.
-        let mut w_sum = 0.0f64;
-        let mut wr_sum = 0.0f64;
-        for d in m.ignore_diags.max(1)..=max_d {
-            let w = denoms[d].0 * m.p0[d];
-            w_sum += w;
-            wr_sum += w * smooth_rel[d];
-        }
-        if w_sum > 0.0 {
-            let mean_rel = wr_sum / w_sum;
-            for d in 1..=max_d {
-                m.dp1[d] = ((smooth_rel[d] - mean_rel).clamp(-0.75, 0.75)) * m.p0[d];
+        // Hard orthogonality gauge constraint: `sum_{d >= ignore_d} w(d) * (dP1(d)/P0(d)) = 0`
+        // (two-pass so post-clamp residuals stay identically zero-mean).
+        let mut centered = smooth_rel;
+        for _ in 0..2 {
+            let mut w_sum = 0.0f64;
+            let mut wr_sum = 0.0f64;
+            for d in m.ignore_diags.max(1)..=max_d {
+                let w = denoms[d].0 * m.p0[d];
+                w_sum += w;
+                wr_sum += w * centered[d];
             }
+            if w_sum > 0.0 {
+                let mean_rel = wr_sum / w_sum;
+                for slot in centered.iter_mut().take(max_d + 1).skip(1) {
+                    *slot = (*slot - mean_rel).clamp(-0.75, 0.75);
+                }
+            }
+        }
+        for d in 1..=max_d {
+            m.dp1[d] = centered[d] * m.p0[d];
         }
     } else {
         m.dp1.fill(0.0);
@@ -708,14 +717,14 @@ fn estimate_kappa1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
         return;
     }
 
-    // Deterministic slab reduction for `kappa1`.
+    // Deterministic slab reduction for `kappa1`, tracking empirical `mean(c_i c_j)` in both strata.
     let n_slabs = n.div_ceil(DET_SLAB_ROWS);
-    let slab_k: Vec<(f64, f64, f64, f64)> = (0..n_slabs)
+    let slab_k: Vec<[f64; 6]> = (0..n_slabs)
         .into_par_iter()
         .map(|s| {
             let r_lo = s * DET_SLAB_ROWS;
             let r_hi = ((s + 1) * DET_SLAB_ROWS).min(n);
-            let mut acc = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let mut acc = [0.0f64; 6]; // obs_pos, obs_neg, exp_pos, exp_neg, cc_exp_pos, cc_exp_neg
             let step = ((max_d - d_lo) / 64).max(1);
             for i in r_lo..r_hi {
                 if !mask.valid[i] || m.v[i] <= 0.0 {
@@ -731,12 +740,12 @@ fn estimate_kappa1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
                     }
                     let prod = ci * m.c[j];
                     if prod > 0.1 {
-                        acc.0 += cnt as f64;
+                        acc[0] += cnt as f64;
                     } else if prod < -0.1 {
-                        acc.1 += cnt as f64;
+                        acc[1] += cnt as f64;
                     }
                 }
-                let mut d = d_lo;
+                let mut d = d_lo + step / 2;
                 while d <= max_d && i + d < n {
                     let j = i + d;
                     let vv = m.v[i] * m.v[j];
@@ -744,9 +753,11 @@ fn estimate_kappa1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
                         let prod = ci * m.c[j];
                         let e = vv * m.p0[d] * (step as f64);
                         if prod > 0.1 {
-                            acc.2 += e;
+                            acc[2] += e;
+                            acc[4] += e * prod;
                         } else if prod < -0.1 {
-                            acc.3 += e;
+                            acc[3] += e;
+                            acc[5] += e * prod;
                         }
                     }
                     d += step;
@@ -755,18 +766,17 @@ fn estimate_kappa1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
             acc
         })
         .collect();
-    let (mut obs_pos, mut obs_neg, mut exp_pos, mut exp_neg) = (0.0, 0.0, 0.0, 0.0);
-    for (a0, a1, a2, a3) in slab_k {
-        obs_pos += a0;
-        obs_neg += a1;
-        exp_pos += a2;
-        exp_neg += a3;
+    let mut tot = [0.0f64; 6];
+    for a in slab_k {
+        for k in 0..6 {
+            tot[k] += a[k];
+        }
     }
 
-    if obs_pos > 10.0 && obs_neg > 10.0 && exp_pos > 0.0 && exp_neg > 0.0 {
-        let ratio = (obs_pos / exp_pos) / (obs_neg / exp_neg);
-        // Mean `c_i c_j` separation between positive and negative strata is roughly ~1.0.
-        m.kappa1 = (0.5 * ratio.ln()).clamp(-0.7, 0.7);
+    if tot[0] > 10.0 && tot[1] > 10.0 && tot[2] > 0.0 && tot[3] > 0.0 {
+        let ratio = (tot[0] / tot[2]) / (tot[1] / tot[3]);
+        let delta_cc = (tot[4] / tot[2] - tot[5] / tot[3]).max(0.25);
+        m.kappa1 = (ratio.ln() / delta_cc).clamp(-0.7, 0.7);
     } else {
         m.kappa1 = 0.0;
     }
@@ -838,12 +848,11 @@ fn estimate_phi_by_dist(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
                     let r_bar = 0.5 * (r0 + r1);
                     let inv_a_sum = 1.0 / a0 + 1.0 / a1;
                     let diff = r0 - r1;
-                    // Trim sharp boundary/loop jumps (`> 3.5 sigma` under moderate `phi = 0.15` prior).
-                    let std_ref = (r_bar * inv_a_sum + 0.30 * r_bar * r_bar).max(1e-12).sqrt();
-                    if diff.abs() > 3.5 * std_ref {
-                        continue;
-                    }
-                    num[d] += diff * diff - r_bar * inv_a_sum;
+                    // Winsorize extreme focal-summit / TAD-wall jumps at `4.5 sigma` (instead of dropping
+                    // high-diff pairs while keeping all diff=0 pairs, which biased `phi` downward).
+                    let std_ref = (r_bar * inv_a_sum + 0.40 * r_bar * r_bar).max(1e-12).sqrt();
+                    let diff_w = diff.clamp(-4.5 * std_ref, 4.5 * std_ref);
+                    num[d] += diff_w * diff_w - r_bar * inv_a_sum;
                     den[d] += 2.0 * r0 * r1;
                 }
             }
@@ -864,7 +873,7 @@ fn estimate_phi_by_dist(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
     let mut last_phi = 0.05f64;
     for d in 1..=max_d {
         if den_d[d] > 10.0 {
-            let est = (num_d[d] / den_d[d]).clamp(1e-3, 0.35);
+            let est = (num_d[d] / den_d[d]).clamp(1e-3, 1.5);
             raw_phi[d] = est;
             last_phi = est;
         } else {
@@ -877,7 +886,7 @@ fn estimate_phi_by_dist(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
         let lo = d.saturating_sub(hw).max(1);
         let hi = (d + hw).min(max_d);
         let s: f64 = raw_phi[lo..=hi].iter().sum();
-        *slot = (s / ((hi - lo + 1) as f64)).clamp(1e-3, 0.35);
+        *slot = (s / ((hi - lo + 1) as f64)).clamp(1e-3, 1.5);
     }
 }
 
@@ -933,20 +942,24 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
     };
 
     // 2. Exact NB Zone (`ignore_d <= d <= w_near` + distal nonzeros via inclusion-exclusion)
-    // using deterministic row slabs so floating-point summation is bit-identical across `-t`.
+    // using sliced deterministic row slabs (`[r_lo .. span_end]`) so RAM stays O(N + max_d)
+    // even at 200 bp – 500 bp while floating-point summation stays bit-identical across `-t`.
     let n_slabs = n.div_ceil(DET_SLAB_ROWS);
-    let slab_sink: Vec<(Vec<f64>, Vec<f64>)> = (0..n_slabs)
+    let slab_sink: Vec<(usize, Vec<f64>, Vec<f64>)> = (0..n_slabs)
         .into_par_iter()
         .map(|s| {
             let r_lo = s * DET_SLAB_ROWS;
             let r_hi = ((s + 1) * DET_SLAB_ROWS).min(n);
-            let mut num_s = vec![0.0f64; n];
-            let mut den_s = vec![0.0f64; n];
+            let span_end = (r_hi + max_d).min(n);
+            let span_len = span_end - r_lo;
+            let mut num_s = vec![0.0f64; span_len];
+            let mut den_s = vec![0.0f64; span_len];
             for i in r_lo..r_hi {
                 let vi = m.v[i];
                 if !mask.valid[i] || vi <= 0.0 {
                     continue;
                 }
+                let li = i - r_lo;
                 let (cols, cnts) = mat.row_slice(i);
                 let mut p_idx = 0usize;
                 while p_idx < cols.len() && (cols[p_idx] as usize) < i + ignore_d {
@@ -967,17 +980,18 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
                     if !mask.valid[j] || vj <= 0.0 {
                         continue;
                     }
+                    let lj = j - r_lo;
                     let d = j - i;
                     let m_ij = m.bg_rate(i, j) + m.stripe_rate(i, j);
                     let mu = vi * vj * m_ij;
                     let w = 1.0 / (1.0 + m.phi_at(d) * mu);
                     if y > 0.0 {
                         let wy = w * y;
-                        num_s[i] += wy;
-                        num_s[j] += wy;
+                        num_s[li] += wy;
+                        num_s[lj] += wy;
                     }
-                    den_s[i] += w * vj * m_ij;
-                    den_s[j] += w * vi * m_ij;
+                    den_s[li] += w * vj * m_ij;
+                    den_s[lj] += w * vi * m_ij;
                 }
 
                 while p_idx < cols.len() {
@@ -989,27 +1003,28 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
                     if d > max_d || !mask.valid[j] || vj <= 0.0 {
                         continue;
                     }
+                    let lj = j - r_lo;
                     let bg = m.bg_rate(i, j);
                     let st = m.stripe_rate(i, j);
                     let m_ij = bg + st;
                     let mu = vi * vj * m_ij;
                     let w = 1.0 / (1.0 + m.phi_at(d) * mu);
                     let wy = w * y;
-                    num_s[i] += wy;
-                    num_s[j] += wy;
-                    den_s[i] += w * vj * m_ij - vj * bg;
-                    den_s[j] += w * vi * m_ij - vi * bg;
+                    num_s[li] += wy;
+                    num_s[lj] += wy;
+                    den_s[li] += w * vj * m_ij - vj * bg;
+                    den_s[lj] += w * vi * m_ij - vi * bg;
                 }
             }
-            (num_s, den_s)
+            (r_lo, num_s, den_s)
         })
         .collect();
 
     let mut num_exact = vec![0.0f64; n];
-    for (num_s, den_s) in slab_sink {
-        for i in 0..n {
-            num_exact[i] += num_s[i];
-            den[i] += den_s[i];
+    for (r_lo, num_s, den_s) in slab_sink {
+        for (off, (&ns, &ds)) in num_s.iter().zip(den_s.iter()).enumerate() {
+            num_exact[r_lo + off] += ns;
+            den[r_lo + off] += ds;
         }
     }
 
@@ -1045,14 +1060,20 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
     }
     for &j in &m.active_left_stripes {
         let vj = m.v[j];
-        if vj <= 0.0 || j <= w_near + 1 {
+        if vj <= 0.0 || j <= w_near {
             continue;
         }
         let i_hi = j.saturating_sub(w_near + 1);
         let i_lo = j.saturating_sub(max_d);
+        let ju = j as u32;
         for i in i_lo..=i_hi {
             let vi = m.v[i];
             if vi <= 0.0 || m.gamma_right[i] > 0.0 {
+                continue;
+            }
+            // Skip distal nonzero pixels (already included in the Exact Zone pass above!).
+            let (cols, _) = mat.row_slice(i);
+            if cols.binary_search(&ju).is_ok() {
                 continue;
             }
             let st = m.stripe_rate(i, j);
@@ -1064,11 +1085,16 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
         }
     }
 
-    // Damped geometric-mean Sinkhorn update + explicit log-mean gauge fix.
+    // Damped geometric-mean Sinkhorn update (clamping dimensionless step ratio) + log-mean gauge fix.
     for i in 0..n {
-        if mask.valid[i] && m.v[i] > 0.0 && num_exact[i] > 0.0 && den[i] > 1e-12 {
-            let ratio = (num_exact[i] / den[i]).clamp(0.05, 20.0);
-            m.v[i] = (m.v[i] * ratio).sqrt();
+        if mask.valid[i] && m.v[i] > 0.0 && den[i] > 1e-12 {
+            if num_exact[i] > 0.0 {
+                let v_target = num_exact[i] / den[i];
+                let step_ratio = (v_target / m.v[i]).clamp(0.05, 20.0);
+                m.v[i] = (m.v[i] * step_ratio.sqrt()).clamp(1e-3, 1e3);
+            } else {
+                m.v[i] = (m.v[i] * 0.5).max(1e-3);
+            }
         }
     }
     let g = gauge_fix_visibility(&mut m.v, &mask.valid);
@@ -1128,20 +1154,23 @@ fn barrier_proximal_step(
     };
     let mut grad_tau = prony_grad.clone();
 
-    // 2. Exact NB Zone straddling gradient + Fisher curvature via deterministic slab difference arrays!
+    // 2. Exact NB Zone straddling gradient + Fisher curvature via sliced deterministic slab arrays!
     let n_slabs = n.div_ceil(DET_SLAB_ROWS);
-    let slab_bar: Vec<(Vec<f64>, Vec<f64>)> = (0..n_slabs)
+    let slab_bar: Vec<(usize, Vec<f64>, Vec<f64>)> = (0..n_slabs)
         .into_par_iter()
         .map(|s| {
             let r_lo = s * DET_SLAB_ROWS;
             let r_hi = ((s + 1) * DET_SLAB_ROWS).min(n);
-            let mut dg_s = vec![0.0f64; n];
-            let mut dh_s = vec![0.0f64; n];
+            let span_end = (r_hi + w_eff_max).min(n);
+            let span_len = span_end - r_lo;
+            let mut dg_s = vec![0.0f64; span_len];
+            let mut dh_s = vec![0.0f64; span_len];
             for i in r_lo..r_hi {
                 let vi = m.v[i];
                 if !mask.valid[i] || vi <= 0.0 {
                     continue;
                 }
+                let li = i - r_lo;
                 let (cols, cnts) = mat.row_slice(i);
                 let mut p_idx = 0usize;
                 while p_idx < cols.len() && (cols[p_idx] as usize) < i + ignore_d {
@@ -1162,6 +1191,7 @@ fn barrier_proximal_step(
                     if !mask.valid[j] || vj <= 0.0 {
                         continue;
                     }
+                    let lj = j - r_lo;
                     let d = j - i;
                     let ci = m.c[i];
                     let cj = m.c[j];
@@ -1179,10 +1209,10 @@ fn barrier_proximal_step(
                     let w = 1.0 / (1.0 + m.phi_at(d) * mu);
                     let dg = ((mu - y) / mu) * w * neg_dmu;
                     let dh = (w / mu) * neg_dmu * neg_dmu;
-                    dg_s[i] += dg;
-                    dg_s[j] -= dg;
-                    dh_s[i] += dh;
-                    dh_s[j] -= dh;
+                    dg_s[li] += dg;
+                    dg_s[lj] -= dg;
+                    dh_s[li] += dh;
+                    dh_s[lj] -= dh;
                 }
 
                 while p_idx < cols.len() {
@@ -1194,6 +1224,7 @@ fn barrier_proximal_step(
                     if d > w_eff_max || !mask.valid[j] || vj <= 0.0 {
                         continue;
                     }
+                    let lj = j - r_lo;
                     let ci = m.c[i];
                     let cj = m.c[j];
                     let p_base = (m.p0[d] + 0.5 * (ci + cj) * m.dp1[d]).max(1e-30);
@@ -1209,23 +1240,25 @@ fn barrier_proximal_step(
                     let neg_dmu = vi * vj * p_base * comp * m.eta * b_ext;
                     let w = 1.0 / (1.0 + m.phi_at(d) * mu);
                     let dg = ((mu - y) / mu) * w * neg_dmu - neg_dmu;
-                    let dh = (w / mu) * neg_dmu * neg_dmu;
-                    dg_s[i] += dg;
-                    dg_s[j] -= dg;
-                    dh_s[i] += dh;
-                    dh_s[j] -= dh;
+                    // Inclusion-exclusion curvature adjustment so distal nonzeros are not double-counted
+                    // against the Prony distal curvature proxy `eta * eta * prony_grad`.
+                    let dh = (w / mu) * neg_dmu * neg_dmu - (m.eta * m.eta) * neg_dmu;
+                    dg_s[li] += dg;
+                    dg_s[lj] -= dg;
+                    dh_s[li] += dh;
+                    dh_s[lj] -= dh;
                 }
             }
-            (dg_s, dh_s)
+            (r_lo, dg_s, dh_s)
         })
         .collect();
 
     let mut diff_g = vec![0.0f64; n];
     let mut diff_h = vec![0.0f64; n];
-    for (dg_s, dh_s) in slab_bar {
-        for k in 0..n {
-            diff_g[k] += dg_s[k];
-            diff_h[k] += dh_s[k];
+    for (r_lo, dg_s, dh_s) in slab_bar {
+        for (off, (&dg, &dh)) in dg_s.iter().zip(dh_s.iter()).enumerate() {
+            diff_g[r_lo + off] += dg;
+            diff_h[r_lo + off] += dh;
         }
     }
 
@@ -1236,9 +1269,7 @@ fn barrier_proximal_step(
         cur_g = cur_g.add_f64(diff_g[k]);
         cur_h = cur_h.add_f64(diff_h[k]);
         grad_tau[k] += cur_g.to_f64();
-        // Include distal Fisher curvature `eta * max(0, G_prony)` (`w ~ 1, dmu^2 / mu = mu_ext * (mu_ext/mu) ~ eta * G_prony`)
-        // so whole-chromosome barrier z-scores & Newton steps match the Exact NB Zone scale!
-        let distal_h = m.eta * prony_grad[k].max(0.0);
+        let distal_h = (m.eta * m.eta) * prony_grad[k].max(0.0);
         h_tau[k] = (cur_h.to_f64() + distal_h).max(1.0);
     }
 
@@ -1365,35 +1396,155 @@ fn refine_eta(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
     m.eta = best_eta;
 }
 
-/// Fit sparse directional extrusion stripes `(gamma_right, gamma_left)` via joint 2-parameter
-/// `(v_anchor, gamma)` profiling so Stage-1 visibility `v_i` cannot swallow one-sided stripes!
-///
-/// For each candidate anchor `i`, we profile `(v_i, gamma_right[i])` jointly across both flanks
-/// (`left: k < i` and `right: j > i`) using the orthogonal distance scaling (`d^-0.25 e^{-d/lambda}`
-/// vs `P0(d) ~ d^-1.15`) and left/right flank asymmetry; symmetrically for `gamma_left[j]`.
-fn fit_directional_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cfg: &Model1DConfig) {
+/// Cached directional flank sums reused by both stripe fitting and barrier polarity refinement.
+struct FlankStats {
+    left_y: Vec<f64>,
+    left_m: Vec<f64>,
+    right_y: Vec<f64>,
+    right_m: Vec<f64>,
+}
+
+/// Shared, mathematically symmetric 1D directional stripe profiler (`(v_base, gamma)` joint LRT
+/// with `>= 55%` shaft continuity and top-25% focal-dot trimming so E-P checkerboards cannot fake stripes).
+fn fit_stripe_1d_profile(
+    rows: &[(f64, f64, f64, f64)], // (y, bg_no_v, basis_no_v, phi)
+    v_cur: f64,
+    v_base: f64,
+    opp_y_sum: f64,
+    opp_m_sum: f64,
+    stripe_l1_z: f64,
+    cont_block_bins: usize,
+) -> (f64, f64) {
+    if rows.len() < 5 {
+        return (0.0, v_cur);
+    }
+    // Check shaft continuity on resolution-invariant `~5 kb` blocks so sparse sub-kb zeros
+    // along a real extrusion stripe don't suppress sensitivity, while isolated E-P dots still fail!
+    let blk = cont_block_bins.max(1);
+    let mut n_blk_pos = 0usize;
+    let mut n_blk_tot = 0usize;
+    for chunk in rows.chunks(blk) {
+        let mut sy = 0.0;
+        let mut sm = 0.0;
+        for &(y, bg_nv, _, _) in chunk {
+            sy += y;
+            sm += v_base * bg_nv;
+        }
+        if sm > 0.0 {
+            n_blk_tot += 1;
+            if sy > sm {
+                n_blk_pos += 1;
+            }
+        }
+    }
+    if n_blk_tot < 4 || (n_blk_pos as f64) / (n_blk_tot as f64) < 0.55 {
+        return (0.0, v_cur);
+    }
+    let mut z_pairs: Vec<(f64, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, &(y, bg_nv, _, _))| {
+            let mu0 = v_base * bg_nv;
+            ((y - mu0) / (mu0 + 1.0).sqrt(), idx)
+        })
+        .collect();
+    z_pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let n_trim = ((rows.len() / 4).max(2)).min(rows.len().saturating_sub(4));
+    let mut is_trimmed = vec![false; rows.len()];
+    for &(_, idx) in z_pairs.iter().take(n_trim) {
+        is_trimmed[idx] = true;
+    }
+
+    let mut score0 = 0.0;
+    let mut info0 = 0.0;
+    for (idx, &(y, bg_nv, b_nv, phi)) in rows.iter().enumerate() {
+        if is_trimmed[idx] {
+            continue;
+        }
+        let mu = (v_base * bg_nv).max(1e-12);
+        let basis = v_base * b_nv;
+        let w = 1.0 / (1.0 + phi * mu);
+        score0 += ((y - mu) / mu) * w * basis;
+        info0 += (w / mu) * basis * basis;
+    }
+    if info0 <= 1e-12 || score0 / info0.sqrt() <= stripe_l1_z {
+        return (0.0, v_cur);
+    }
+
+    let l1 = stripe_l1_z * info0.sqrt();
+    let mut gamma = ((score0 - l1) / info0).max(0.0);
+    for _ in 0..4 {
+        let mut g = 0.0;
+        let mut h = 0.0;
+        for (idx, &(y, bg_nv, b_nv, phi)) in rows.iter().enumerate() {
+            if is_trimmed[idx] {
+                continue;
+            }
+            let basis = v_base * b_nv;
+            let mu = (v_base * bg_nv + gamma * basis).max(1e-12);
+            let w = 1.0 / (1.0 + phi * mu);
+            g += ((y - mu) / mu) * w * basis;
+            h += (w / mu) * basis * basis;
+        }
+        if h <= 1e-12 {
+            break;
+        }
+        gamma = (gamma + (g - l1) / h).max(0.0);
+    }
+    let mut ll_h1 = 0.0;
+    let mut ll_h0 = 0.0;
+    for (idx, &(y, bg_nv, b_nv, phi)) in rows.iter().enumerate() {
+        if is_trimmed[idx] {
+            continue;
+        }
+        ll_h1 += nb_loglik_kernel(y, v_base * (bg_nv + gamma * b_nv), phi);
+        ll_h0 += nb_loglik_kernel(y, v_cur * bg_nv, phi);
+    }
+    if opp_m_sum > 0.0 {
+        ll_h1 += opp_y_sum * v_base.ln() - v_base * opp_m_sum;
+        ll_h0 += opp_y_sum * v_cur.ln() - v_cur * opp_m_sum;
+    }
+    let lrt = 2.0 * (ll_h1 - ll_h0);
+    if lrt > stripe_l1_z * stripe_l1_z && gamma > 0.0 {
+        (gamma, v_base)
+    } else {
+        (0.0, v_cur)
+    }
+}
+
+/// Fit sparse directional extrusion stripes `(gamma_right, gamma_left)` symmetrically via joint
+/// 2-parameter `(v_anchor, gamma)` profiling using sliced O(N + w_stripe) slab buffers.
+fn fit_directional_stripes(
+    mat: &BandMatrix,
+    mask: &BinMask,
+    m: &mut Model1D,
+    cfg: &Model1DConfig,
+) -> FlankStats {
     let n = mat.n_bins;
     let max_d = m.max_dist_bins;
     let ignore_d = m.ignore_diags;
     let w_stripe = ((3.0 * m.lambda_bins).round() as usize).clamp(ignore_d + 4, max_d);
 
-    // Deterministic slab reduction for flank sums.
-    type FlankOut = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+    // Sliced deterministic slab reduction for flank sums (O(N + w_stripe) RAM even at 200 bp!).
+    type FlankSlab = (usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
     let n_slabs = n.div_ceil(DET_SLAB_ROWS);
-    let slab_flanks: Vec<FlankOut> = (0..n_slabs)
+    let slab_flanks: Vec<FlankSlab> = (0..n_slabs)
         .into_par_iter()
         .map(|s| {
             let r_lo = s * DET_SLAB_ROWS;
             let r_hi = ((s + 1) * DET_SLAB_ROWS).min(n);
-            let mut ly = vec![0.0f64; n];
-            let mut lm = vec![0.0f64; n];
-            let mut ry = vec![0.0f64; n];
-            let mut rm = vec![0.0f64; n];
+            let span_end = (r_hi + w_stripe).min(n);
+            let span_len = span_end - r_lo;
+            let mut ly = vec![0.0f64; span_len];
+            let mut lm = vec![0.0f64; span_len];
+            let mut ry = vec![0.0f64; span_len];
+            let mut rm = vec![0.0f64; span_len];
             for i in r_lo..r_hi {
                 let vi = m.v[i];
                 if !mask.valid[i] || vi <= 0.0 {
                     continue;
                 }
+                let li = i - r_lo;
                 let (cols, cnts) = mat.row_slice(i);
                 let mut p_idx = 0usize;
                 while p_idx < cols.len() && (cols[p_idx] as usize) < i + ignore_d {
@@ -1412,16 +1563,17 @@ fn fit_directional_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
                     if !mask.valid[j] || vj <= 0.0 {
                         continue;
                     }
+                    let lj = j - r_lo;
                     let bg = m.bg_rate(i, j);
                     let mu0 = (vi * vj * bg).max(1e-12);
                     let w = 1.0 / (1.0 + m.phi_at(j - i) * mu0);
-                    ry[i] += w * y;
-                    rm[i] += w * vj * bg;
-                    ly[j] += w * y;
-                    lm[j] += w * vi * bg;
+                    ry[li] += w * y;
+                    rm[li] += w * vj * bg;
+                    ly[lj] += w * y;
+                    lm[lj] += w * vi * bg;
                 }
             }
-            (ly, lm, ry, rm)
+            (r_lo, ly, lm, ry, rm)
         })
         .collect();
 
@@ -1429,17 +1581,18 @@ fn fit_directional_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
     let mut left_m_sum = vec![0.0f64; n];
     let mut right_y_sum = vec![0.0f64; n];
     let mut right_m_sum = vec![0.0f64; n];
-    for (ly, lm, ry, rm) in slab_flanks {
-        for k in 0..n {
-            left_y_sum[k] += ly[k];
-            left_m_sum[k] += lm[k];
-            right_y_sum[k] += ry[k];
-            right_m_sum[k] += rm[k];
+    for (r_lo, ly, lm, ry, rm) in slab_flanks {
+        for off in 0..ly.len() {
+            let k = r_lo + off;
+            left_y_sum[k] += ly[off];
+            left_m_sum[k] += lm[off];
+            right_y_sum[k] += ry[off];
+            right_m_sum[k] += rm[off];
         }
     }
 
-    // 1. Rightward stripes `gamma_right[i]`: use unstriped-baseline `v_base` anchored on left flank
-    // (or short-range contacts if near chromosome start) so `v_i` cannot absorb a rightward stripe!
+    let cont_block_bins = (5_000u64 / m.resolution.max(1)).clamp(1, 25) as usize;
+    // 1. Rightward stripes `gamma_right[i]`.
     let right_res: Vec<(f64, f64)> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -1447,8 +1600,6 @@ fn fit_directional_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
             if !mask.valid[i] || vi_cur <= 0.0 || i + ignore_d + 3 >= n {
                 return (0.0, vi_cur);
             }
-            // Baseline visibility estimate from opposite (left) flank if available, capped <= vi_cur.
-            // Require genuine directional right-over-left asymmetry (`> 1.25x`), matching leftward stripes symmetrically.
             let left_ratio = if left_m_sum[i] > 1.0 {
                 left_y_sum[i] / left_m_sum[i]
             } else {
@@ -1474,8 +1625,6 @@ fn fit_directional_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
                 p_idx += 1;
             }
             let j_end = (i + w_stripe).min(n - 1);
-
-            // Collect right-flank `(y, bg_no_v, basis_no_v, phi)`.
             let mut rows_r: Vec<(f64, f64, f64, f64)> = Vec::new();
             for j in (i + ignore_d)..=j_end {
                 let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
@@ -1496,195 +1645,31 @@ fn fit_directional_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
                     * (-(m.prefix_tr[j] - m.prefix_tr[i])).exp()
                     * df.powf(-m.beta_st)
                     * (-df / m.lambda_bins).exp();
-                if basis_no_v <= 1e-18 {
-                    continue;
+                if basis_no_v > 1e-18 {
+                    rows_r.push((y, bg_no_v, basis_no_v, m.phi_at(d)));
                 }
-                rows_r.push((y, bg_no_v, basis_no_v, m.phi_at(d)));
             }
-            if rows_r.len() < 5 {
-                return (0.0, vi_cur);
-            }
-
-            // Continuity check + top-25% focal-dot trimming!
-            // A genuine 1D extrusion stripe elevates the shaft continuously (`>= 55%` of shaft bins above `mu0`),
-            // whereas a microcompartment E-P checkerboard row has isolated dots separated by baseline chromatin.
-            let mut z_pairs: Vec<(f64, usize)> = rows_r
-                .iter()
-                .enumerate()
-                .map(|(idx, &(y, bg_nv, _, _))| {
-                    let mu0 = v_base * bg_nv;
-                    ((y - mu0) / (mu0 + 1.0).sqrt(), idx)
-                })
-                .collect();
-            let pos_frac = z_pairs.iter().filter(|&&(z, _)| z > 0.0).count() as f64
-                / (z_pairs.len() as f64);
-            if pos_frac < 0.55 {
-                return (0.0, vi_cur);
-            }
-            z_pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let n_trim = ((rows_r.len() / 4).max(2)).min(rows_r.len().saturating_sub(4));
-            let mut is_trimmed = vec![false; rows_r.len()];
-            for &(_, idx) in z_pairs.iter().take(n_trim) {
-                is_trimmed[idx] = true;
-            }
-
-            // Score test at `gamma = 0` under unstriped `v_base` on the continuous shaft (top 25% trimmed).
-            let mut score0 = 0.0;
-            let mut info0 = 0.0;
-            for (idx, &(y, bg_nv, b_nv, phi)) in rows_r.iter().enumerate() {
-                if is_trimmed[idx] {
-                    continue;
-                }
-                let mu = (v_base * bg_nv).max(1e-12);
-                let basis = v_base * b_nv;
-                let w = 1.0 / (1.0 + phi * mu);
-                score0 += ((y - mu) / mu) * w * basis;
-                info0 += (w / mu) * basis * basis;
-            }
-            if info0 <= 1e-12 || score0 / info0.sqrt() <= cfg.stripe_l1_z {
-                return (0.0, vi_cur);
-            }
-
-            let l1 = cfg.stripe_l1_z * info0.sqrt();
-            let mut gamma = ((score0 - l1) / info0).max(0.0);
-            for _ in 0..4 {
-                let mut g = 0.0;
-                let mut h = 0.0;
-                for (idx, &(y, bg_nv, b_nv, phi)) in rows_r.iter().enumerate() {
-                    if is_trimmed[idx] {
-                        continue;
-                    }
-                    let basis = v_base * b_nv;
-                    let mu = (v_base * bg_nv + gamma * basis).max(1e-12);
-                    let w = 1.0 / (1.0 + phi * mu);
-                    g += ((y - mu) / mu) * w * basis;
-                    h += (w / mu) * basis * basis;
-                }
-                if h <= 1e-12 {
-                    break;
-                }
-                gamma = (gamma + (g - l1) / h).max(0.0);
-            }
-            let mut ll_h1 = 0.0;
-            let mut ll_h0 = 0.0;
-            for (idx, &(y, bg_nv, b_nv, phi)) in rows_r.iter().enumerate() {
-                if is_trimmed[idx] {
-                    continue;
-                }
-                ll_h1 += nb_loglik_kernel(y, v_base * (bg_nv + gamma * b_nv), phi);
-                ll_h0 += nb_loglik_kernel(y, vi_cur * bg_nv, phi);
-            }
-            // Include left-flank likelihood difference (`v_base` vs `vi_cur`) using Poisson/NB proxy.
-            if left_m_sum[i] > 0.0 {
-                ll_h1 += left_y_sum[i] * v_base.ln() - v_base * left_m_sum[i];
-                ll_h0 += left_y_sum[i] * vi_cur.ln() - vi_cur * left_m_sum[i];
-            }
-            let lrt = 2.0 * (ll_h1 - ll_h0);
-            if lrt > cfg.stripe_l1_z * cfg.stripe_l1_z && gamma > 0.0 {
-                (gamma, v_base)
-            } else {
-                (0.0, vi_cur)
-            }
+            fit_stripe_1d_profile(
+                &rows_r,
+                vi_cur,
+                v_base,
+                left_y_sum[i],
+                left_m_sum[i],
+                cfg.stripe_l1_z,
+                cont_block_bins,
+            )
         })
         .collect();
 
-    let mut new_gr = vec![0.0; n];
-    for i in 0..n {
-        new_gr[i] = right_res[i].0;
-    }
-
-    // 2. Leftward stripes `gamma_left[j]`: use opposite (right) flank visibility `v_right[j]`
-    // so Stage-1 `v[j]` cannot mask a leftward stripe either!
-    let v_right_base: Vec<f64> = (0..n)
+    // 2. Leftward stripes `gamma_left[j]`: 100% symmetric with rightward stripes (same top-25% trim,
+    //    4 NB Newton steps, and 2-flank LRT; only scans bins passing the 1.25x left-over-right screen!).
+    let left_res: Vec<(f64, f64)> = (0..n)
+        .into_par_iter()
         .map(|j| {
             let vj_cur = m.v[j];
-            if right_m_sum[j] > 1.0 && right_y_sum[j] > 0.0 {
-                (right_y_sum[j] / right_m_sum[j]).clamp(0.1 * vj_cur, vj_cur)
-            } else {
-                vj_cur
+            if !mask.valid[j] || vj_cur <= 0.0 || j < ignore_d + 4 {
+                return (0.0, vj_cur);
             }
-        })
-        .collect();
-
-    type LeftSlab = (Vec<f64>, Vec<f64>, Vec<u32>, Vec<u32>);
-    let slab_l: Vec<LeftSlab> = (0..n_slabs)
-        .into_par_iter()
-        .map(|s| {
-            let r_lo = s * DET_SLAB_ROWS;
-            let r_hi = ((s + 1) * DET_SLAB_ROWS).min(n);
-            let mut sc = vec![0.0f64; n];
-            let mut inf = vec![0.0f64; n];
-            let mut n_pos = vec![0u32; n];
-            let mut n_tot = vec![0u32; n];
-            for i in r_lo..r_hi {
-                let vi = m.v[i];
-                if !mask.valid[i] || vi <= 0.0 {
-                    continue;
-                }
-                let (cols, cnts) = mat.row_slice(i);
-                let mut p_idx = 0usize;
-                while p_idx < cols.len() && (cols[p_idx] as usize) < i + ignore_d {
-                    p_idx += 1;
-                }
-                let j_end = (i + w_stripe).min(n - 1);
-                for j in (i + ignore_d)..=j_end {
-                    let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
-                        let v = cnts[p_idx] as f64;
-                        p_idx += 1;
-                        v
-                    } else {
-                        0.0
-                    };
-                    let vj = v_right_base[j];
-                    if !mask.valid[j] || vj <= 0.0 {
-                        continue;
-                    }
-                    let d = j - i;
-                    let df = d as f64;
-                    let basis = vi
-                        * vj
-                        * (-(m.prefix_tl[j] - m.prefix_tl[i])).exp()
-                        * df.powf(-m.beta_st)
-                        * (-df / m.lambda_bins).exp();
-                    if basis <= 1e-18 {
-                        continue;
-                    }
-                    let mu0 = (vi * vj * m.bg_rate(i, j)).max(1e-12);
-                    let w = 1.0 / (1.0 + m.phi_at(d) * mu0);
-                    n_tot[j] += 1;
-                    if y > mu0 {
-                        n_pos[j] += 1;
-                    }
-                    // Huber-cap focal E-P dots tightly at `z = 2.5` so checkerboard dots cannot fake a leftward stripe!
-                    let sd = (mu0 / w).sqrt();
-                    let z_raw = (y - mu0) / sd;
-                    let y_eff = if z_raw > 2.5 { mu0 + 2.5 * sd } else { y };
-                    sc[j] += ((y_eff - mu0) / mu0) * w * basis;
-                    inf[j] += (w / mu0) * basis * basis;
-                }
-            }
-            (sc, inf, n_pos, n_tot)
-        })
-        .collect();
-    let mut score_l = vec![0.0f64; n];
-    let mut info_l = vec![0.0f64; n];
-    let mut pos_l = vec![0u32; n];
-    let mut tot_l = vec![0u32; n];
-    for (sc, inf, np, nt) in slab_l {
-        for j in 0..n {
-            score_l[j] += sc[j];
-            info_l[j] += inf[j];
-            pos_l[j] += np[j];
-            tot_l[j] += nt[j];
-        }
-    }
-
-    let mut new_gl = vec![0.0f64; n];
-    for j in 0..n {
-        if mask.valid[j] && info_l[j] > 1e-12 && tot_l[j] >= 5 {
-            let pos_frac = (pos_l[j] as f64) / (tot_l[j] as f64);
-            let z = score_l[j] / info_l[j].sqrt();
-            // Require continuous shaft (`>= 55%` positive bins) AND left-over-right asymmetry.
             let left_ratio = if left_m_sum[j] > 1.0 {
                 left_y_sum[j] / left_m_sum[j]
             } else {
@@ -1693,112 +1678,259 @@ fn fit_directional_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
             let right_ratio = if right_m_sum[j] > 1.0 {
                 right_y_sum[j] / right_m_sum[j]
             } else {
-                left_ratio
+                0.0
             };
-            if pos_frac >= 0.55 && z > cfg.stripe_l1_z && left_ratio > 1.25 * right_ratio.max(0.1) {
-                let l1 = cfg.stripe_l1_z * info_l[j].sqrt();
-                new_gl[j] = ((score_l[j] - l1) / info_l[j]).max(0.0);
+            if right_m_sum[j] > 1.0 && left_ratio <= 1.25 * right_ratio.max(0.1) {
+                return (0.0, vj_cur);
             }
-        }
-    }
+            let v_base = if right_m_sum[j] > 1.0 && right_y_sum[j] > 0.0 {
+                right_ratio.clamp(0.15 * vj_cur, vj_cur)
+            } else {
+                vj_cur
+            };
+
+            let i_lo = j.saturating_sub(w_stripe);
+            let i_hi = j - ignore_d;
+            let mut rows_l: Vec<(f64, f64, f64, f64)> = Vec::new();
+            for i in i_lo..=i_hi {
+                let vi = m.v[i];
+                if !mask.valid[i] || vi <= 0.0 {
+                    continue;
+                }
+                let y = mat.get(i, j);
+                let d = j - i;
+                let df = d as f64;
+                let bg_no_v = vi * m.bg_rate(i, j);
+                let basis_no_v = vi
+                    * (-(m.prefix_tl[j] - m.prefix_tl[i])).exp()
+                    * df.powf(-m.beta_st)
+                    * (-df / m.lambda_bins).exp();
+                if basis_no_v > 1e-18 {
+                    rows_l.push((y, bg_no_v, basis_no_v, m.phi_at(d)));
+                }
+            }
+            fit_stripe_1d_profile(
+                &rows_l,
+                vj_cur,
+                v_base,
+                right_y_sum[j],
+                right_m_sum[j],
+                cfg.stripe_l1_z,
+                cont_block_bins,
+            )
+        })
+        .collect();
+
+    let new_gr: Vec<f64> = right_res.iter().map(|x| x.0).collect();
+    let new_gl: Vec<f64> = left_res.iter().map(|x| x.0).collect();
 
     // Non-maximum suppression within `+-1` bin so each stripe anchors cleanly at its summit bin,
-    // and restore unstriped visibility `v_base` at newly discovered stripe anchors!
+    // restore unstriped visibility `v_base` at stripe anchors, and rescale rates by `g^2`!
     m.gamma_right = nms_1d(&new_gr);
     m.gamma_left = nms_1d(&new_gl);
     for i in 0..n {
         if m.gamma_right[i] > 0.0 {
             m.v[i] = right_res[i].1;
         } else if m.gamma_left[i] > 0.0 {
-            m.v[i] = v_right_base[i];
+            m.v[i] = left_res[i].1;
         }
     }
-    gauge_fix_visibility(&mut m.v, &mask.valid);
+    let g = gauge_fix_visibility(&mut m.v, &mask.valid);
+    let g2 = g * g;
+    for slot in &mut m.p0 {
+        *slot *= g2;
+    }
+    for slot in &mut m.dp1 {
+        *slot *= g2;
+    }
+    for slot in &mut m.gamma_right {
+        *slot *= g2;
+    }
+    for slot in &mut m.gamma_left {
+        *slot *= g2;
+    }
     m.refresh_caches();
+
+    FlankStats {
+        left_y: left_y_sum,
+        left_m: left_m_sum,
+        right_y: right_y_sum,
+        right_m: right_m_sum,
+    }
+}
+
+/// Fit global cohesin extrusion processivity `lambda_bins` (`[40 kb, 1.5 Mb]`) via 1D NB
+/// log-likelihood profile along active rightward and leftward stripe shafts.
+fn estimate_lambda_from_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
+    let n_stripes = m.active_right_stripes.len() + m.active_left_stripes.len();
+    if n_stripes < 3 {
+        return;
+    }
+    let res = m.resolution.max(1) as f64;
+    let max_d = m.max_dist_bins;
+    let ignore_d = m.ignore_diags;
+    let lam_candidates_bp = [
+        40_000.0, 60_000.0, 90_000.0, 125_000.0, 175_000.0, 250_000.0, 350_000.0, 500_000.0,
+        750_000.0, 1_100_000.0, 1_500_000.0,
+    ];
+    let old_lam = m.lambda_bins;
+    let w_eval = ((2.5 * old_lam).round() as usize).clamp(ignore_d + 4, max_d);
+
+    let mut best_lam = old_lam;
+    let mut best_ll = f64::NEG_INFINITY;
+    for &lam_bp in &lam_candidates_bp {
+        let lam_b = (lam_bp / res).max(10.0);
+        // Gather `(y, bg_mu, unit_st, phi)` along active rightward stripes so we profile-optimize
+        // a single scalar amplitude multiplier `c_amp > 0` for each candidate `lam_b` (preventing
+        // L1 amplitude shrinkage from pushing `lambda` to the upper boundary!).
+        let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for &i in m.active_right_stripes.iter().take(64) {
+            let vi = m.v[i];
+            if vi <= 0.0 {
+                continue;
+            }
+            let gr = m.gamma_right[i];
+            let (cols, cnts) = mat.row_slice(i);
+            let mut p_idx = cols.partition_point(|&c| (c as usize) < i + ignore_d);
+            let j_end = (i + w_eval).min(mat.n_bins - 1);
+            for j in (i + ignore_d)..=j_end {
+                let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
+                    let v = cnts[p_idx] as f64;
+                    p_idx += 1;
+                    v
+                } else {
+                    0.0
+                };
+                let vj = m.v[j];
+                if !mask.valid[j] || vj <= 0.0 {
+                    continue;
+                }
+                let d = j - i;
+                let df = d as f64;
+                let bg_mu = (vi * vj * m.bg_rate(i, j)).max(1e-12);
+                let unit_st = vi
+                    * vj
+                    * gr
+                    * (-(m.prefix_tr[j] - m.prefix_tr[i])).exp()
+                    * df.powf(-m.beta_st)
+                    * (-df / lam_b).exp();
+                if unit_st > 1e-12 {
+                    pts.push((y, bg_mu, unit_st, m.phi_at(d)));
+                }
+            }
+        }
+        if pts.len() < 10 {
+            continue;
+        }
+        // Profile-optimize `c_amp > 0` via 4 damped NB Newton steps.
+        let mut c_amp = 1.0f64;
+        for _ in 0..4 {
+            let mut g = 0.0;
+            let mut h = 0.0;
+            for &(y, bg_mu, u, phi) in &pts {
+                let mu = (bg_mu + c_amp * u).max(1e-12);
+                let w = 1.0 / (1.0 + phi * mu);
+                g += ((y - mu) / mu) * w * u;
+                h += (w / mu) * u * u;
+            }
+            if h <= 1e-18 {
+                break;
+            }
+            c_amp = (c_amp + 0.8 * (g / h)).clamp(0.05, 50.0);
+        }
+        let mut ll = 0.0f64;
+        for &(y, bg_mu, u, phi) in &pts {
+            ll += nb_loglik_kernel(y, bg_mu + c_amp * u, phi);
+        }
+        if ll > best_ll {
+            best_ll = ll;
+            best_lam = lam_b;
+        }
+    }
+    m.lambda_bins = best_lam;
 }
 
 /// Split each active barrier `tau_k = tau_left[k] + tau_right[k]` into directional components
-/// `(tau_left, tau_right)` using stripe-launch polarity + directional stripe termination,
-/// regularized by `barrier_sym_penalty * (tau_left - tau_right)^2` on unstriped walls.
-fn refine_barrier_polarity(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cfg: &Model1DConfig) {
-    let n = mat.n_bins;
+/// `(tau_left, tau_right)` using:
+/// 1. Physical `±5 kb` stripe-launch coupling (catching both native and `5 kb -> 1 kb` prolonged walls),
+/// 2. Local directional flank asymmetry right at the barrier (`right_ratio` vs `left_ratio`).
+///
+/// Unstriped / symmetric barriers with weak directional evidence remain strictly symmetric (`0.5 / 0.5`)
+/// instead of being randomly clamped by non-local residual bleed!
+fn refine_barrier_polarity(mask: &BinMask, m: &mut Model1D, flanks: &FlankStats) {
+    let n = m.n_bins;
     if n < 3 {
         return;
     }
-    let mut asym_evidence = vec![0.0f64; n - 1];
+    let w_pol = (5_000u64 / m.resolution.max(1)).clamp(1, 5) as usize;
+    let d_ref = ((10_000u64 / m.resolution.max(1)) as usize).clamp(1, m.max_dist_bins);
+    let p_ref = m.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
+    let st_scale = (d_ref as f64).powf(-m.beta_st) / p_ref;
 
-    // 1. Direct anchor launch coupling:
-    // Rightward stripe at bin `i` implies leftward-blocking wall `tau_left` at edge `i - 1/2` (`k = i - 1`).
-    // Leftward stripe at bin `j` implies rightward-blocking wall `tau_right` at edge `j + 1/2` (`k = j`).
-    for &i in &m.active_right_stripes {
-        let strength = m.gamma_right[i];
-        if i > 0 {
-            asym_evidence[i - 1] += strength;
-        }
-    }
-    for &j in &m.active_left_stripes {
-        let strength = m.gamma_left[j];
-        if j + 1 < n {
-            asym_evidence[j] -= strength;
-        }
-    }
-
-    // 2. Directional stripe termination along interior edges (using linear row slice scan + difference array!).
-    let w_stripe = ((3.0 * m.lambda_bins).round() as usize).clamp(m.ignore_diags + 2, m.max_dist_bins);
-    let one_minus_rho = 1.0 - m.rho;
-    let mut asym_diff = vec![0.0f64; n];
-    for &i in &m.active_right_stripes {
-        let vi = m.v[i];
-        if vi <= 0.0 {
-            continue;
-        }
-        let j_lo = i + m.ignore_diags;
-        let j_end = (i + w_stripe).min(n - 1);
-        if j_lo > j_end {
-            continue;
-        }
-        let (cols, cnts) = mat.row_slice(i);
-        let mut p_idx = cols.partition_point(|&c| (c as usize) < j_lo);
-        for j in j_lo..=j_end {
-            let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
-                let v = cnts[p_idx] as f64;
-                p_idx += 1;
-                v
-            } else {
-                0.0
-            };
-            if !mask.valid[j] || m.v[j] <= 0.0 {
-                continue;
-            }
-            let mu = m.mu_bg_stripe(i, j).max(1e-12);
-            let st = vi * m.v[j] * m.stripe_rate(i, j);
-            if st <= 1e-12 {
-                continue;
-            }
-            let w = 1.0 / (1.0 + m.phi_at(j - i) * mu);
-            let d_asym = ((y - mu) / mu) * w * one_minus_rho * st;
-            asym_diff[i] += d_asym;
-            asym_diff[j] -= d_asym;
-        }
-    }
-    let mut run_asym = 0.0;
-    for k in 0..(n - 1) {
-        run_asym += asym_diff[k];
-        asym_evidence[k] += run_asym;
-    }
-
-    // Update polarity fraction `f_left in [0, 1]` holding `tau_tot = tau_left + tau_right` fixed.
     for k in 0..(n - 1) {
         let tot = m.tau_left[k] + m.tau_right[k];
         if tot <= 0.0 {
             continue;
         }
-        // Maximize `asym_evidence[k] * (tau_L - tau_R) - lambda_sym * (tau_L - tau_R)^2`
-        // => `(tau_L - tau_R) = asym_evidence[k] / (2 * lambda_sym)`, clamped to `[-tot, tot]`.
-        let delta = (asym_evidence[k] / (2.0 * cfg.barrier_sym_penalty.max(1e-6)))
-            .clamp(-tot, tot);
-        m.tau_left[k] = 0.5 * (tot + delta);
-        m.tau_right[k] = 0.5 * (tot - delta);
+        let lo = k.saturating_sub(w_pol);
+        let hi = (k + 1 + w_pol).min(n - 1);
+
+        // 1. Direct dimensionless stripe-launch evidence within `±5 kb` of barrier edge `k + 1/2`.
+        let mut r_launch = 0.0f64;
+        let mut l_launch = 0.0f64;
+        for bin in lo..=hi {
+            if m.gamma_right[bin] > 0.0 {
+                r_launch = r_launch.max(m.gamma_right[bin] * st_scale);
+            }
+            if m.gamma_left[bin] > 0.0 {
+                l_launch = l_launch.max(m.gamma_left[bin] * st_scale);
+            }
+        }
+        let stripe_diff = r_launch - l_launch;
+
+        // 2. Local directional flank asymmetry right at the barrier anchor bins `[k, k+1]` (`±2 kb`).
+        let f_lo = k.saturating_sub(w_pol / 2);
+        let f_hi = (k + 1 + w_pol / 2).min(n - 1);
+        let mut ly = 0.0;
+        let mut lm = 0.0;
+        let mut ry = 0.0;
+        let mut rm = 0.0;
+        for bin in f_lo..=f_hi {
+            if mask.valid[bin] {
+                ly += flanks.left_y[bin];
+                lm += flanks.left_m[bin];
+                ry += flanks.right_y[bin];
+                rm += flanks.right_m[bin];
+            }
+        }
+        let flank_score = if lm > 5.0 && rm > 5.0 && ly > 2.0 && ry > 2.0 {
+            let lr = ly / lm;
+            let rr = ry / rm;
+            let log_asym = (rr / lr).ln();
+            // Approximate SE of log(rr / lr) ~ sqrt(1/ly + 1/ry); require >= 20% asymmetry AND z >= 2.5.
+            let se = (1.0 / ly + 1.0 / ry).sqrt().max(0.05);
+            if log_asym.abs() >= 0.18 && (log_asym.abs() / se) >= 2.5 {
+                log_asym
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        // Combine gated directional evidence smoothly; keep unpolarized walls strictly `0.5 / 0.5`.
+        let f_left = if stripe_diff.abs() > 0.05 {
+            let s = 2.5 * stripe_diff + 1.5 * flank_score;
+            (1.0 / (1.0 + (-s).exp())).clamp(0.05, 0.95)
+        } else if flank_score.abs() > 0.0 {
+            let s = 2.5 * flank_score;
+            (1.0 / (1.0 + (-s).exp())).clamp(0.15, 0.85)
+        } else {
+            0.5
+        };
+
+        m.tau_left[k] = tot * f_left;
+        m.tau_right[k] = tot * (1.0 - f_left);
     }
     m.refresh_caches();
 }

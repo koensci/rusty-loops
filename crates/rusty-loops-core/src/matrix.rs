@@ -194,7 +194,12 @@ impl BandMatrix {
         }
         let coarse_n = self.n_bins.div_ceil(factor);
         let coarse_res = self.resolution.saturating_mul(factor as u64);
-        let coarse_max_d = self.max_dist_bins.div_ceil(factor).min(coarse_n.saturating_sub(1));
+        // Keep only coarse diagonals with 100% complete fine-diagonal coverage so the outermost
+        // coarse diagonal never suffers a 40%–96% truncation cliff that distorts P0(s) and Prony fits.
+        let coarse_max_d = ((self.max_dist_bins + 1) / factor)
+            .saturating_sub(1)
+            .max(1)
+            .min(coarse_n.saturating_sub(1));
 
         // Process coarse rows in parallel (deterministic order via `collect`).
         let coarse_rows: Vec<(Vec<u32>, Vec<f32>)> = (0..coarse_n)
@@ -420,6 +425,8 @@ impl CoarseCisMatrix {
             for i in 0..n {
                 if valid[i] && tmp[i] > 0.0 {
                     w[i] *= (mean_s / tmp[i]).sqrt();
+                } else {
+                    w[i] = 0.0;
                 }
             }
         }
@@ -532,7 +539,14 @@ impl CoarseCisMatrix {
         for (a, &i) in valid_idx.iter().enumerate() {
             corr_deg += v[a] * (row_sums[i] - med_sum);
         }
-        let sign = if corr_deg < 0.0 { -1.0 } else { 1.0 };
+        let sign = if corr_deg < -1e-12 {
+            -1.0
+        } else if corr_deg > 1e-12 {
+            1.0
+        } else {
+            let first_nz = v.iter().copied().find(|&x| x.abs() > 1e-12).unwrap_or(1.0);
+            if first_nz < 0.0 { -1.0 } else { 1.0 }
+        };
 
         // Standardize to robust [-1, 1] via 95th percentile absolute value clamp.
         let mut abs_vals: Vec<f64> = v.iter().map(|x| x.abs()).collect();

@@ -55,7 +55,7 @@ impl Dd {
         let (s1, s2) = Self::two_sum(self.hi, rhs.hi);
         let (t1, t2) = Self::two_sum(self.lo, rhs.lo);
         let c = s2 + t1;
-        let (vh, vl) = Self::quick_two_sum(s1, c);
+        let (vh, vl) = Self::two_sum(s1, c);
         let (hi, lo) = Self::quick_two_sum(vh, t2 + vl);
         Self { hi, lo }
     }

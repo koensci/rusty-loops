@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! `rusty-loops-core`: Pure-Rust biophysical deconvolution engine for chromatin
 //! loops, directional extrusion stripes, barrier impedances, and microcompartments.
 

@@ -1,16 +1,18 @@
+#![forbid(unsafe_code)]
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use rusty_loops_core::caller::{
-    BiophysicalConfig, call_chrom_biophysical, write_barriers_bed, write_loops_bedpe,
-    write_stripes_bed, write_sv_bedpe,
+    BiophysicalConfig, apply_global_bh_fdr, call_chrom_biophysical, write_barriers_bed,
+    write_loops_bedpe, write_stripes_bed, write_sv_bedpe,
 };
 use rusty_loops_core::io::{
     CoolerLoadOptions, CoolerReader, PairsLoadOptions, load_pairs_file, read_chrom_sizes,
@@ -107,6 +109,28 @@ fn main() -> Result<()> {
             .context("Failed to initialize Rayon thread pool")?;
     }
 
+    if !cli.fdr.is_finite() || cli.fdr <= 0.0 || cli.fdr > 1.0 {
+        bail!("--fdr must be finite and in (0, 1], got {}", cli.fdr);
+    }
+    if let Some(r) = cli.resolution
+        && r == 0
+    {
+        bail!("--resolution must be > 0");
+    }
+    if let (Some(mn), Some(mx)) = (cli.min_dist_bp, cli.max_dist_bp)
+        && mn >= mx
+    {
+        bail!("--min-dist ({mn}) must be strictly less than --max-dist ({mx})");
+    }
+
+    let mut dedup_chroms = Vec::new();
+    let mut seen_chroms = HashSet::new();
+    for c in &cli.chroms {
+        if seen_chroms.insert(c.clone()) {
+            dedup_chroms.push(c.clone());
+        }
+    }
+
     let t0 = Instant::now();
     let mut cfg = BiophysicalConfig::default();
     cfg.deconvolve.fdr = cli.fdr;
@@ -123,6 +147,8 @@ fn main() -> Result<()> {
     let mut all_loops = Vec::new();
     let mut all_svs = Vec::new();
     let mut all_results = Vec::new();
+    let mut total_m_eff = 0usize;
+    let mut n_chroms_run = 0usize;
 
     if is_pairs {
         let res = cli
@@ -141,12 +167,14 @@ fn main() -> Result<()> {
             &PairsLoadOptions {
                 resolution: res,
                 max_dist_bins,
-                chrom_filter: cli.chroms.clone(),
+                chrom_filter: dedup_chroms.clone(),
                 chrom_sizes,
             },
         )?;
         for bundle in bundles {
             let r = call_chrom_biophysical(&bundle, &cfg);
+            total_m_eff += r.output.m_eff;
+            n_chroms_run += 1;
             all_loops.extend(r.output.loops.clone());
             all_svs.extend(r.output.sv_candidates.clone());
             if cli.barriers_out.is_some() || cli.stripes_out.is_some() {
@@ -165,10 +193,10 @@ fn main() -> Result<()> {
             max_dist_bins,
             build_coarse_cis: true,
         };
-        let target_chroms: Vec<String> = if cli.chroms.is_empty() {
+        let target_chroms: Vec<String> = if dedup_chroms.is_empty() {
             reader.chroms().iter().map(|c| c.name.clone()).collect()
         } else {
-            cli.chroms.clone()
+            dedup_chroms.clone()
         };
 
         for chrom in &target_chroms {
@@ -183,12 +211,19 @@ fn main() -> Result<()> {
                 "Loaded chromosome f32 banded CSR"
             );
             let r = call_chrom_biophysical(&bundle, &cfg);
+            total_m_eff += r.output.m_eff;
+            n_chroms_run += 1;
             all_loops.extend(r.output.loops.clone());
             all_svs.extend(r.output.sv_candidates.clone());
             if cli.barriers_out.is_some() || cli.stripes_out.is_some() {
                 all_results.push(r);
             }
         }
+    }
+
+    // Apply genome-wide BH-FDR across all processed chromosomes to control global FDR strictly.
+    if n_chroms_run > 1 {
+        apply_global_bh_fdr(&mut all_loops, total_m_eff, cfg.deconvolve.fdr);
     }
 
     write_loops_bedpe(BufWriter::new(File::create(&cli.output)?), &all_loops)?;
