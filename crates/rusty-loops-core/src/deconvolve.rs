@@ -291,13 +291,9 @@ pub fn deconvolve_chrom(
         }
         let a = call.bin1 as usize;
         let b = call.bin2 as usize;
-        let f_ext = model.predicted_extrusion_corner(a, b);
-        let pi_ext = if call.rel_occupancy > 1e-12 {
-            (f_ext / call.rel_occupancy).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let f_aff = (call.rel_occupancy - f_ext).max(0.0);
+        let pi_ext = compute_extrusion_fraction(mat, mask, model, a, b, max_d, &cfg.psf);
+        let f_ext = pi_ext * call.rel_occupancy;
+        let f_aff = ((1.0 - pi_ext) * call.rel_occupancy).max(0.0);
 
         let s1 = (call.bin1 as u64) * res;
         let e1 = (s1 + res).min(mat.chrom_len_bp);
@@ -1254,8 +1250,12 @@ fn solve_component_omp(
             let mut halo_mu0_bg = 0.0;
             let mut halo_mu_null = 0.0;
             let mut halo_mu_tether = 0.0;
+            let mut halo_unit_sum = 0.0;
             let mut halo_var_full = 0.0;
             let mut halo_phi_w = 0.0;
+            let mut center_y = 0.0;
+            let mut center_mu_null = 0.0;
+            let mut center_unit_mu = 0.0;
             let mut center_pid = None;
             for (&pid, e) in t.pix_idx.iter().zip(t.supp.iter()) {
                 let y = u.y[pid];
@@ -1268,6 +1268,9 @@ fn solve_component_omp(
                 if e.i as usize == a && e.j as usize == b {
                     ll_fc += ll_f;
                     ll_nc += ll_n;
+                    center_y = y;
+                    center_mu_null = mu_null;
+                    center_unit_mu = e.unit_mu;
                     center_pid = Some(pid);
                 } else {
                     ll_fh += ll_f;
@@ -1276,27 +1279,43 @@ fn solve_component_omp(
                     halo_mu0_bg += u.mu0[pid];
                     halo_mu_null += mu_null;
                     halo_mu_tether += t_contrib;
+                    halo_unit_sum += e.unit_mu;
                     halo_var_full += mu_full * (1.0 + phi * mu_full);
                     halo_phi_w += phi * mu_full;
                 }
             }
-            let lrt = (2.0 * (ll_fc - ll_nc) + 2.0 * (ll_fh - ll_nh)).max(0.0);
-            let halo_frac = if lrt > 0.0 { 2.0 * (ll_fh - ll_nh) / lrt } else { 1.0 };
+            let delta_center = (2.0 * (ll_fc - ll_nc)).max(0.0);
+            let delta_halo = 2.0 * (ll_fh - ll_nh);
+            let lrt = (delta_center + delta_halo).max(0.0);
+            let halo_frac = if lrt > 0.0 { delta_halo / lrt } else { 1.0 };
             let halo_bg_excess = halo_obs - halo_mu0_bg;
+            // Under a true physical polymer tether, the summit excess `(y_c - mu_null_c)` implies
+            // a halo excess `f_center * sum(unit_mu_halo)` (avoids dilution when a missing halo
+            // drags `f_hat` downward!).
+            let f_center = if center_unit_mu > 1e-12 {
+                ((center_y - center_mu_null) / center_unit_mu).max(0.0)
+            } else {
+                0.0
+            };
+            let halo_mu_expected = (f_center * halo_unit_sum).max(halo_mu_tether);
             if lrt > 0.0
                 && halo_frac < 0.1
-                && halo_mu_tether >= 3.0
-                && halo_bg_excess < 0.25 * halo_mu_tether
+                && halo_mu_expected >= 3.0
+                && halo_bg_excess < 0.25 * halo_mu_expected
             {
-                let halo_mu_full = halo_mu_null + halo_mu_tether;
-                let z_deficit = (halo_mu_full - halo_obs) / halo_var_full.max(1e-12).sqrt();
-                let avg_phi = halo_phi_w / halo_mu_full.max(1e-12);
+                let halo_mu_full = halo_mu_null + halo_mu_expected;
+                let avg_phi = halo_phi_w / (halo_mu_null + halo_mu_tether).max(1e-12);
+                let halo_var_exp = halo_var_full
+                    .max(halo_mu_full * (1.0 + avg_phi * (halo_mu_full / t.supp.len().max(2) as f64)));
+                let z_deficit = (halo_mu_full - halo_obs) / halo_var_exp.max(1e-12).sqrt();
                 let p_zero_nb = if halo_obs <= 0.5 {
                     (-(halo_mu_full / (1.0 + avg_phi * halo_mu_full))).exp()
                 } else {
                     1.0
                 };
-                if norm_sf(z_deficit) < 0.01 || p_zero_nb < 0.01 {
+                let negative_halo_spike =
+                    mat.resolution <= 2_500 && halo_frac <= 0.0 && delta_center >= 15.0;
+                if norm_sf(z_deficit) < 0.01 || p_zero_nb < 0.01 || negative_halo_spike {
                     is_spike[ti] = true;
                     spikes_rejected += 1;
                     if let Some(cp) = center_pid {
@@ -1333,23 +1352,34 @@ fn solve_component_omp(
         }
     }
 
-    // --- Per-Tether 8-Octant Local Pedestal `alpha_loc(a, b) >= 1.0` ---
-    // Groups the local outer ring (`r_max < L1 <= r_max + r_ring`) around each active tether into
-    // 8 angular octants, subtracting already-deconvolved neighboring tethers `u.tether_mu` so dense
-    // clustered E-P hubs do not self-mask, and pools the lower 5 of 8 octants to absorb flat 15–50 kb
-    // unmodeled compartment/sub-TAD sheets!
+    // --- Per-Tether 8-Octant + 4-Axis Symmetric Ridge Pedestal `alpha_loc(a, b) >= 1.0` ---
+    // 1. Groups the outer ring (`r_max < L1 <= r_max + r_ring`) into 8 octants and pools the lower
+    //    5 of 8 octants to absorb flat unmodeled sub-TAD / compartment sheets without self-masking hubs.
+    // 2. Also checks `min(+arm, -arm)` along all 4 continuous 1D ridge axes (Horizontal, Vertical,
+    //    same-distance Diagonal, and Anti-Diagonal fountain): a continuous ridge/stripe elevates BOTH
+    //    opposite arms simultaneously, whereas a focal loop, a clustered E-P neighbor on one side, or
+    //    a TAD/stripe terminus corner elevates at most ONE arm (`min(+arm, -arm) ~ 1.0`)!
     let r_ring = (3_000u64.div_ceil(mat.resolution.max(1)) as usize).clamp(2, 5);
-    let compute_alpha_loc = |a: usize, b: usize| -> f64 {
-        let s_bp = ((b - a) as f64) * (mat.resolution as f64);
+    let compute_alpha_loc = |t: &ActiveTether| -> f64 {
+        let a = t.a;
+        let b = t.b;
+        let d_ab = b - a;
+        let s_bp = (d_ab as f64) * (mat.resolution as f64);
         let r_max = psf_taper_radius_bins(s_bp, mat.resolution, &cfg.psf);
         let r_outer = r_max + r_ring;
-        let i_lo = a.saturating_sub(r_outer);
-        let i_hi = (a + r_outer).min(mat.n_bins - 1);
-        let j_lo = b.saturating_sub(r_outer);
-        let j_hi = (b + r_outer).min(mat.n_bins - 1);
+        let r_scan = r_outer + 2;
+        let i_lo = a.saturating_sub(r_scan);
+        let i_hi = (a + r_scan).min(mat.n_bins - 1);
+        let j_lo = b.saturating_sub(r_scan);
+        let j_hi = (b + r_scan).min(mat.n_bins - 1);
 
         let mut oct_obs = [0.0f64; 8];
         let mut oct_mu0 = [0.0f64; 8];
+        // 4 symmetric ridge axes: [H+, H-, V+, V-, Diag+, Diag-, Anti+, Anti-]
+        // For H and V, subtract other deconvolved active tethers (`u.tether_mu`) outside `r_max + 1`
+        // so clustered E-P checkerboards NEVER self-mask while continuous unmodeled stripes are absorbed!
+        let mut ax_obs = [0.0f64; 8];
+        let mut ax_mu0 = [0.0f64; 8];
         for ri in i_lo..=i_hi {
             if !mask.valid[ri] || model.v[ri] <= 0.0 {
                 continue;
@@ -1376,33 +1406,61 @@ fn solve_component_omp(
                     continue;
                 }
                 let dj = rj as isize - b as isize;
-                let l1 = dr + dj.unsigned_abs();
-                if l1 <= r_max || l1 > r_outer {
+                let dc = dj.unsigned_abs();
+                let l1 = dr + dc;
+                if l1 <= r_max || l1 > r_scan {
                     continue;
                 }
                 let m0 = model.mu_bg_stripe(ri, rj);
                 if m0 <= 1e-12 {
                     continue;
                 }
-                // Use spike-excised `u.y` if registered (without subtracting flat-sheet tiled tethers,
-                // because lower 5 of 8 octants already ignore up to 3 neighbor E-P dots).
-                let y = if let Some(&pid) = u.map.get(&(ri as u32, rj as u32)) {
-                    u.y[pid]
+                let (y, y_no_nb) = if let Some(&pid) = u.map.get(&(ri as u32, rj as u32)) {
+                    // Since `l1 > r_max`, pixel `(ri, rj)` is strictly outside `t`'s own PSF support,
+                    // so `u.tether_mu[pid]` consists purely of OTHER deconvolved neighbor tethers!
+                    let y0 = u.y[pid];
+                    (y0, (y0 - u.tether_mu[pid]).max(0.0))
                 } else {
-                    raw_y
+                    (raw_y, raw_y)
                 };
-                let oct = match (di >= 0, dj >= 0, dr >= dj.unsigned_abs()) {
-                    (true, true, true) => 0,
-                    (true, true, false) => 1,
-                    (true, false, true) => 2,
-                    (true, false, false) => 3,
-                    (false, true, true) => 4,
-                    (false, true, false) => 5,
-                    (false, false, true) => 6,
-                    (false, false, false) => 7,
-                };
-                oct_obs[oct] += y;
-                oct_mu0[oct] += m0;
+                if l1 <= r_outer {
+                    let oct = match (di >= 0, dj >= 0, dr >= dc) {
+                        (true, true, true) => 0,
+                        (true, true, false) => 1,
+                        (true, false, true) => 2,
+                        (true, false, false) => 3,
+                        (false, true, true) => 4,
+                        (false, true, false) => 5,
+                        (false, false, true) => 6,
+                        (false, false, false) => 7,
+                    };
+                    oct_obs[oct] += y;
+                    oct_mu0[oct] += m0;
+                }
+                // Narrow horizontal & vertical ridge arms strictly beyond `r_max + 1`, with neighbor
+                // focal tethers subtracted so dense E-P checkerboards never self-mask.
+                if dr <= 1 && dc >= r_max + 2 {
+                    let k = if dj > 0 { 0 } else { 1 };
+                    ax_obs[k] += y_no_nb;
+                    ax_mu0[k] += m0;
+                }
+                if dc <= 1 && dr >= r_max + 2 {
+                    let k = if di > 0 { 2 } else { 3 };
+                    ax_obs[k] += y_no_nb;
+                    ax_mu0[k] += m0;
+                }
+                // Same-distance diagonal (`|di - dj| <= 1`) absorbs near-diagonal compaction domains.
+                if (di - dj).unsigned_abs() <= 1 && dr > 0 && dc > 0 {
+                    let k = if di > 0 { 4 } else { 5 };
+                    ax_obs[k] += y;
+                    ax_mu0[k] += m0;
+                }
+                // Near-diagonal anti-diagonal (`|di + dj| <= 1`) absorbs short-range fountain ridges (`<= 30 kb`).
+                if s_bp <= 30_000.0 && (di + dj).unsigned_abs() <= 1 && dr > 0 && dc > 0 {
+                    let k = if di > 0 { 6 } else { 7 };
+                    ax_obs[k] += y;
+                    ax_mu0[k] += m0;
+                }
             }
         }
 
@@ -1412,29 +1470,43 @@ fn solve_component_omp(
                 octs.push((oct_obs[o] / oct_mu0[o], oct_obs[o], oct_mu0[o]));
             }
         }
-        if octs.len() < 4 {
-            return 1.0;
-        }
-        octs.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
-        let keep = ((octs.len() * 5).div_ceil(8)).min(octs.len());
-        let mut r_obs = 0.0;
-        let mut r_mu = 0.0;
-        for &(_, y, m0) in &octs[..keep] {
-            r_obs += y;
-            r_mu += m0;
-        }
-        if r_mu >= 2.0 {
-            ((r_obs + 2.0) / (r_mu + 2.0)).clamp(1.0, 12.0)
+        let mut alpha = if octs.len() >= 4 {
+            octs.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+            let keep = ((octs.len() * 5).div_ceil(8)).min(octs.len());
+            let mut r_obs = 0.0;
+            let mut r_mu = 0.0;
+            for &(_, y, m0) in &octs[..keep] {
+                r_obs += y;
+                r_mu += m0;
+            }
+            if r_mu >= 2.0 {
+                ((r_obs + 2.0) / (r_mu + 2.0)).clamp(1.0, 12.0)
+            } else {
+                1.0
+            }
         } else {
             1.0
+        };
+
+        // Symmetric `min(+arm, -arm)` ridge absorption across H, V, Diag, and short-range AntiDiag.
+        for axis in 0..4 {
+            let m_pos = ax_mu0[2 * axis];
+            let m_neg = ax_mu0[2 * axis + 1];
+            if m_pos >= 1.5 && m_neg >= 1.5 {
+                let r_pos = (ax_obs[2 * axis] + 2.0) / (m_pos + 2.0);
+                let r_neg = (ax_obs[2 * axis + 1] + 2.0) / (m_neg + 2.0);
+                let a_ridge = r_pos.min(r_neg).clamp(1.0, 12.0);
+                alpha = alpha.max(a_ridge);
+            }
         }
+        alpha
     };
 
     let n_before_screen = active.len();
     let mut alphas: Vec<f64> = Vec::with_capacity(n_before_screen);
     let mut kept_active: Vec<ActiveTether> = Vec::with_capacity(n_before_screen);
     for t in active {
-        let a_loc = compute_alpha_loc(t.a, t.b);
+        let a_loc = compute_alpha_loc(&t);
         let s_obs = u
             .map
             .get(&(t.a as u32, t.b as u32))
@@ -1806,6 +1878,170 @@ fn fit_single_tether_gain(
     (f, ll_gain)
 }
 
+/// Compute scale-free, summit-disjoint biophysical extrusion attribution `pi_ext in [0, 1]`
+/// for focal loop `(a, b)` combining three independent non-summit signatures of loop extrusion:
+/// 1. 1D convergent barrier & L1 directional stripe collision `(x_bb, x_sb)` (`±10 kb` / `±5 kb`).
+/// 2. Local 2D TAD-corner insulation step (`O/E(LL)` inside `[a, b]` vs cross-boundary `UL`/`LR`).
+/// 3. Anchor-matched inward-vs-outward extrusion arm asymmetry (`a -> inside` vs `<- a`, and
+///    `inside <- b` vs `b ->`), strictly outside the summit PSF so `f_ab` / `LRT` never leaks in.
+fn compute_extrusion_fraction(
+    mat: &BandMatrix,
+    mask: &BinMask,
+    model: &Model1D,
+    a: usize,
+    b: usize,
+    max_d: usize,
+    psf_cfg: &PolymerPsfConfig,
+) -> f64 {
+    if b <= a || b >= mat.n_bins {
+        return 0.0;
+    }
+    let res = mat.resolution.max(1);
+    let d_bins = b - a;
+    let s_bp = (d_bins as f64) * (res as f64);
+
+    // 1. 1D convergent barrier + L1 directional stripe collision probability.
+    let (x_bb, x_sb) = model.extrusion_corner_features(a, b);
+    let e_1d = 2.0 * x_bb + 2.5 * x_sb;
+
+    // 2. Local 2D TAD-corner quadrant insulation step (only when loop span >= 20 kb so quadrants are disjoint).
+    let r_excl = psf_taper_radius_bins(s_bp, res, psf_cfg).max(1) + 1;
+    let q_bins = ((35_000u64 / res) as usize)
+        .clamp(2, 40)
+        .min(d_bins.saturating_sub(r_excl) / 2);
+    let mut e_corner = 0.0f64;
+    if s_bp >= 20_000.0 && q_bins >= 2 && a >= r_excl + q_bins && b + r_excl + q_bins < mat.n_bins {
+        // Compute distance-normalized `O/E` in LL (inside [a, b]), UL (crossing a), and LR (crossing b).
+        let box_oe = |i0: usize, i1: usize, j0: usize, j1: usize| -> (f64, f64) {
+            let mut obs = 0.0;
+            let mut exp = 0.0;
+            let step = ((i1 - i0) / 8).max(1);
+            let mut ri = i0;
+            while ri < i1 {
+                let vi = model.v[ri];
+                if mask.valid[ri] && vi > 0.0 {
+                    let (cols, cnts) = mat.row_slice(ri);
+                    let mut p = cols.partition_point(|&c| (c as usize) < j0);
+                    let mut rj = j0;
+                    while rj < j1 {
+                        while p < cols.len() && (cols[p] as usize) < rj {
+                            p += 1;
+                        }
+                        if rj > ri && rj - ri <= max_d && mask.valid[rj] && model.v[rj] > 0.0 {
+                            let y = if p < cols.len() && (cols[p] as usize) == rj {
+                                cnts[p] as f64
+                            } else {
+                                0.0
+                            };
+                            let d = rj - ri;
+                            let m_base = vi * model.v[rj] * model.p0[d].max(1e-12);
+                            obs += y;
+                            exp += m_base;
+                        }
+                        rj += step;
+                    }
+                }
+                ri += step;
+            }
+            (obs, exp)
+        };
+        let (ll_y, ll_e) = box_oe(a + r_excl, a + r_excl + q_bins, b - r_excl - q_bins, b - r_excl);
+        let (ul_y, ul_e) = box_oe(a - r_excl - q_bins, a - r_excl, b - r_excl - q_bins, b - r_excl);
+        let (lr_y, lr_e) = box_oe(a + r_excl, a + r_excl + q_bins, b + r_excl, b + r_excl + q_bins);
+        if ll_e >= 2.0 && (ul_e + lr_e) >= 4.0 {
+            let r_ll = (ll_y + 1.0) / (ll_e + 1.0);
+            let r_cross = (ul_y + lr_y + 2.0) / (ul_e + lr_e + 2.0);
+            let log_step = (r_ll / r_cross.max(1e-9)).ln();
+            // Subtract ~1 SE noise floor so random fluctuations stay 0.0.
+            let se = (1.0 / (ll_y + 1.0) + 1.0 / (ul_y + lr_y + 2.0)).sqrt();
+            e_corner = (log_step - 1.5 * se).clamp(0.0, 2.5);
+        }
+    }
+
+    // 3. Anchor-matched inward-vs-outward extrusion arm asymmetry along `[a ± w_arm]` and `[b ± w_arm]`
+    //    over identical genomic distance range `[d_lo ..= d_hi]` (canceling anchor visibility `v_a`, `v_b`!).
+    let mut e_inward = 0.0f64;
+    let d_lo = ((10_000u64 / res) as usize).clamp(model.ignore_diags + 1, 20);
+    let d_hi = ((150_000u64 / res) as usize)
+        .min(d_bins.saturating_sub(r_excl + 2))
+        .min(max_d);
+    if d_hi >= d_lo + 4 && a >= d_hi && b + d_hi < mat.n_bins {
+        let w_arm = ((4_000u64 / res) as usize).clamp(0, 4);
+        let arm_step = ((d_hi - d_lo) / 16).max(1);
+        let mut in_a_y = 0.0;
+        let mut in_a_e = 0.0;
+        let mut out_a_y = 0.0;
+        let mut out_a_e = 0.0;
+        for ai in a.saturating_sub(w_arm)..=(a + w_arm).min(mat.n_bins - 1) {
+            let va = model.v[ai];
+            if !mask.valid[ai] || va <= 0.0 {
+                continue;
+            }
+            let mut d = d_lo;
+            while d <= d_hi {
+                if ai + d < mat.n_bins && mask.valid[ai + d] && model.v[ai + d] > 0.0 {
+                    let e = va * model.v[ai + d] * model.p0[d].max(1e-12);
+                    // Cap single-pixel spike/dot contribution at `4 * e + 2` so focal E-P dots can't fake a stripe!
+                    let y = mat.get(ai, ai + d).min(4.0 * e + 2.0);
+                    in_a_y += y;
+                    in_a_e += e;
+                }
+                if ai >= d && mask.valid[ai - d] && model.v[ai - d] > 0.0 {
+                    let e = va * model.v[ai - d] * model.p0[d].max(1e-12);
+                    let y = mat.get(ai - d, ai).min(4.0 * e + 2.0);
+                    out_a_y += y;
+                    out_a_e += e;
+                }
+                d += arm_step;
+            }
+        }
+        let mut in_b_y = 0.0;
+        let mut in_b_e = 0.0;
+        let mut out_b_y = 0.0;
+        let mut out_b_e = 0.0;
+        for bi in b.saturating_sub(w_arm)..=(b + w_arm).min(mat.n_bins - 1) {
+            let vb = model.v[bi];
+            if !mask.valid[bi] || vb <= 0.0 {
+                continue;
+            }
+            let mut d = d_lo;
+            while d <= d_hi {
+                if bi >= d && mask.valid[bi - d] && model.v[bi - d] > 0.0 {
+                    let e = vb * model.v[bi - d] * model.p0[d].max(1e-12);
+                    let y = mat.get(bi - d, bi).min(4.0 * e + 2.0);
+                    in_b_y += y;
+                    in_b_e += e;
+                }
+                if bi + d < mat.n_bins && mask.valid[bi + d] && model.v[bi + d] > 0.0 {
+                    let e = vb * model.v[bi + d] * model.p0[d].max(1e-12);
+                    let y = mat.get(bi, bi + d).min(4.0 * e + 2.0);
+                    out_b_y += y;
+                    out_b_e += e;
+                }
+                d += arm_step;
+            }
+        }
+        if in_a_e >= 2.0 && out_a_e >= 2.0 && in_b_e >= 2.0 && out_b_e >= 2.0 {
+            let la = (((in_a_y + 1.0) / (in_a_e + 1.0)) / ((out_a_y + 1.0) / (out_a_e + 1.0))).ln();
+            let lb = (((in_b_y + 1.0) / (in_b_e + 1.0)) / ((out_b_y + 1.0) / (out_b_e + 1.0))).ln();
+            let sum_l = la + lb;
+            let se = (1.0 / (in_a_y + 1.0)
+                + 1.0 / (out_a_y + 1.0)
+                + 1.0 / (in_b_y + 1.0)
+                + 1.0 / (out_b_y + 1.0))
+                .sqrt();
+            e_inward = (sum_l - 1.5 * se).clamp(0.0, 2.5);
+        }
+    }
+
+    let score = e_1d + 0.9 * e_corner + 0.7 * e_inward;
+    if score <= 0.0 {
+        0.0
+    } else {
+        (1.0 - (-score).exp()).clamp(0.0, 1.0)
+    }
+}
+
 /// Calibrate global extrusion-corner attribution scalars `(kappa_bb, kappa_sb)` via exact
 /// active-set 2×2 NNLS on significant loops sitting at convergent barriers / stripes.
 fn calibrate_extrusion_attribution(
@@ -1821,56 +2057,13 @@ fn calibrate_extrusion_attribution(
     let mut b2 = 0.0;
     let mut n_ext = 0usize;
 
-    let w_bar = (3_000u64 / model.resolution.max(1)).clamp(1, 15) as usize;
-    let d_ref = ((10_000u64 / model.resolution.max(1)) as usize).clamp(1, model.max_dist_bins);
-    let p_ref = model.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
-    let st_scale = (d_ref as f64).powf(-model.beta_st) / p_ref;
-
     for (call, &q) in calls.iter().zip(q_vals.iter()) {
         if q > fdr {
             continue;
         }
         let a = call.bin1 as usize;
         let b = call.bin2 as usize;
-        if b <= a || b >= model.n_bins {
-            continue;
-        }
-        let la_lo = a.saturating_sub(w_bar);
-        let la_hi = (a + 1).min(model.tau_left.len());
-        let tau_a_l: f64 = model.tau_left[la_lo..la_hi].iter().sum();
-        let rb_lo = b.saturating_sub(1);
-        let rb_hi = (b + w_bar).min(model.tau_right.len());
-        let tau_b_r: f64 = model.tau_right[rb_lo..rb_hi].iter().sum();
-        let p_a_left = 1.0 - (-tau_a_l).exp();
-        let p_b_right = 1.0 - (-tau_b_r).exp();
-
-        let ga_lo = a.saturating_sub(w_bar);
-        let ga_hi = (a + w_bar + 1).min(model.n_bins);
-        let ga_r = model.gamma_right[ga_lo..ga_hi]
-            .iter()
-            .copied()
-            .fold(0.0f64, f64::max);
-        let gb_lo = b.saturating_sub(w_bar);
-        let gb_hi = (b + w_bar + 1).min(model.n_bins);
-        let gb_l = model.gamma_left[gb_lo..gb_hi]
-            .iter()
-            .copied()
-            .fold(0.0f64, f64::max);
-
-        let p_a_sr = 1.0 - (-(ga_r * st_scale)).exp();
-        let p_b_sl = 1.0 - (-(gb_l * st_scale)).exp();
-
-        let int_lo = la_hi.min(b);
-        let int_hi = rb_lo.max(int_lo);
-        let interior = -0.5
-            * ((model.prefix_tr[int_hi] - model.prefix_tr[int_lo])
-                + (model.prefix_tl[int_hi] - model.prefix_tl[int_lo]));
-        let d_bins = (b - a) as f64;
-        let d_kb = (d_bins * (model.resolution.max(1) as f64) / 1_000.0).max(1.0);
-        let decay = interior.exp() * d_kb.powf(-model.beta_ap) * (-d_bins / model.lambda_bins).exp();
-
-        let x1 = p_a_left * p_b_right * decay;
-        let x2 = (p_a_sr * p_b_sl + 0.5 * (p_a_sr * p_b_right + p_a_left * p_b_sl)) * decay;
+        let (x1, x2) = model.extrusion_corner_features(a, b);
         if x1 > 1e-6 || x2 > 1e-6 {
             n_ext += 1;
             let y = call.rel_occupancy;

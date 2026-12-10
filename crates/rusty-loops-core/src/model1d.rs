@@ -90,6 +90,12 @@ pub struct Model1D {
     pub gamma_right: Vec<f64>,
     /// Leftward extrusion stripe strength `gamma_j^{<-}` (anchored at `j`), length `N`.
     pub gamma_left: Vec<f64>,
+    /// Transverse-broadened rightward stripe rate `gamma_right_eff[0..N]` (absorbs `±1..3` bin shoulders).
+    pub gamma_right_eff: Vec<f64>,
+    /// Transverse-broadened leftward stripe rate `gamma_left_eff[0..N]` (absorbs `±1..3` bin shoulders).
+    pub gamma_left_eff: Vec<f64>,
+    /// Fitted monotone transverse shoulder weights `w_tr[0..r_tr]` at offsets `±1, ±2, ...` bins.
+    pub stripe_transverse_weights: Vec<f64>,
     /// Active rightward stripe bin indices.
     pub active_right_stripes: Vec<usize>,
     /// Active leftward stripe bin indices.
@@ -127,12 +133,44 @@ impl Model1D {
         }
         self.active_right_stripes.clear();
         self.active_left_stripes.clear();
+        self.gamma_right_eff.resize(n, 0.0);
+        self.gamma_left_eff.resize(n, 0.0);
+        self.gamma_right_eff.fill(0.0);
+        self.gamma_left_eff.fill(0.0);
         for i in 0..n {
-            if self.gamma_right[i] > 0.0 {
+            let gr = self.gamma_right[i];
+            if gr > 0.0 {
                 self.active_right_stripes.push(i);
+                self.gamma_right_eff[i] += gr;
+                for (off, &w) in self.stripe_transverse_weights.iter().enumerate() {
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let dt = off + 1;
+                    if i >= dt {
+                        self.gamma_right_eff[i - dt] += w * gr;
+                    }
+                    if i + dt < n {
+                        self.gamma_right_eff[i + dt] += w * gr;
+                    }
+                }
             }
-            if self.gamma_left[i] > 0.0 {
+            let gl = self.gamma_left[i];
+            if gl > 0.0 {
                 self.active_left_stripes.push(i);
+                self.gamma_left_eff[i] += gl;
+                for (off, &w) in self.stripe_transverse_weights.iter().enumerate() {
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let dt = off + 1;
+                    if i >= dt {
+                        self.gamma_left_eff[i - dt] += w * gl;
+                    }
+                    if i + dt < n {
+                        self.gamma_left_eff[i + dt] += w * gl;
+                    }
+                }
             }
         }
     }
@@ -153,11 +191,12 @@ impl Model1D {
         p_base * comp * b_bg
     }
 
-    /// Directional extrusion stripe rate `Delta_stripe(i, j)` (`i < j`, exact interior edges `T_j - T_i`).
+    /// Directional extrusion stripe rate `Delta_stripe(i, j)` (`i < j`, exact interior edges `T_j - T_i`,
+    /// incorporating finite-width transverse stripe shoulders via `gamma_*_eff`).
     #[inline]
     pub fn stripe_rate(&self, i: usize, j: usize) -> f64 {
-        let gr = self.gamma_right[i];
-        let gl = self.gamma_left[j];
+        let gr = self.gamma_right_eff[i];
+        let gl = self.gamma_left_eff[j];
         if gr == 0.0 && gl == 0.0 {
             return 0.0;
         }
@@ -189,63 +228,68 @@ impl Model1D {
         self.phi[d.min(self.max_dist_bins)]
     }
 
-    /// 1D-predicted convergent extrusion corner occupancy `f_ab^ext` (both double-barrier
-    /// and one-sided stripe-into-barrier collisions; zero extra per-pair parameters).
+    /// 1D-predicted convergent extrusion corner occupancy `f_ab^ext` (combining convergent
+    /// 1D barriers, directional stripes, and continuous sub-threshold directional flank asymmetry;
+    /// zero extra per-pair parameters).
     ///
-    /// Pools barrier arrest over a symmetric physical `~5 kb` anchor window (`±w_bar`)
-    /// so sub-kb loops offset by 1–3 kb from a multigrid CTCF edge are properly attributed,
-    /// while interior attenuation integrates strictly between the anchors (`[a+w_bar..b-w_bar]`).
+    /// Uses a symmetric `±10 kb` barrier-matching window (bridging `5 kb -> fine` multigrid
+    /// prolongation offsets cleanly) and soft interior attenuation so long-range CTCF loops
+    /// (`200–500 kb`) are not crushed relative to short-range E-P loops!
     #[inline]
     pub fn predicted_extrusion_corner(&self, a: usize, b: usize) -> f64 {
+        let (x_bb, x_sb) = self.extrusion_corner_features(a, b);
+        self.kappa_bb * x_bb + self.kappa_sb * x_sb
+    }
+
+    /// Raw dimensionless `(x_bb, x_sb)` 1D extrusion-corner basis features for loop `(a, b)`
+    /// using symmetric `±10 kb` barrier windows and `±5 kb` L1 directional stripe windows.
+    #[inline]
+    pub fn extrusion_corner_features(&self, a: usize, b: usize) -> (f64, f64) {
         if b <= a || b >= self.n_bins {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        let w_bar = (3_000u64 / self.resolution.max(1)).clamp(1, 15) as usize;
+        let res = self.resolution.max(1);
+        let d_bins = b - a;
+        // Symmetric physical `±10 kb` barrier window (capped to `< d / 3` so short loops stay crisp).
+        let w_bar = ((10_000u64 / res) as usize)
+            .clamp(1, 15)
+            .min((d_bins / 3).max(1));
         let la_lo = a.saturating_sub(w_bar);
-        let la_hi = (a + 1).min(self.tau_left.len());
+        let la_hi = (a + w_bar + 1).min(self.tau_left.len());
         let tau_a_l: f64 = self.tau_left[la_lo..la_hi].iter().sum();
-        let rb_lo = b.saturating_sub(1);
-        let rb_hi = (b + w_bar).min(self.tau_right.len());
+        let rb_lo = b.saturating_sub(w_bar);
+        let rb_hi = (b + w_bar + 1).min(self.tau_right.len());
         let tau_b_r: f64 = self.tau_right[rb_lo..rb_hi].iter().sum();
 
         let p_a_left = 1.0 - (-tau_a_l).exp();
         let p_b_right = 1.0 - (-tau_b_r).exp();
 
-        let ga_lo = a.saturating_sub(w_bar);
-        let ga_hi = (a + w_bar + 1).min(self.n_bins);
+        let w_st = ((5_000u64 / res) as usize)
+            .clamp(1, 8)
+            .min((d_bins / 3).max(1));
+        let ga_lo = a.saturating_sub(w_st);
+        let ga_hi = (a + w_st + 1).min(self.n_bins);
         let ga_r = self.gamma_right[ga_lo..ga_hi]
             .iter()
             .copied()
             .fold(0.0f64, f64::max);
-        let gb_lo = b.saturating_sub(w_bar);
-        let gb_hi = (b + w_bar + 1).min(self.n_bins);
+        let gb_lo = b.saturating_sub(w_st);
+        let gb_hi = (b + w_st + 1).min(self.n_bins);
         let gb_l = self.gamma_left[gb_lo..gb_hi]
             .iter()
             .copied()
             .fold(0.0f64, f64::max);
 
-        // Normalize stripe amplitudes into dimensionless `[0, 1]` launch probabilities using `P0(10 kb)`
-        // (scaled by `d_ref^{-beta_st}` so `ga_r * d_ref^{-beta_st} / P0(10 kb)` is resolution-invariant!).
-        let d_ref = ((10_000u64 / self.resolution.max(1)) as usize).clamp(1, self.max_dist_bins);
+        // Normalize L1 stripe amplitudes into dimensionless `[0, 1]` launch probabilities using `P0(10 kb)`.
+        let d_ref = ((10_000u64 / res) as usize).clamp(1, self.max_dist_bins);
         let p_ref = self.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
         let st_scale = (d_ref as f64).powf(-self.beta_st) / p_ref;
         let p_a_sr = 1.0 - (-(ga_r * st_scale)).exp();
         let p_b_sl = 1.0 - (-(gb_l * st_scale)).exp();
 
-        let drive = self.kappa_bb * p_a_left * p_b_right
-            + self.kappa_sb * (p_a_sr * p_b_sl + 0.5 * (p_a_sr * p_b_right + p_a_left * p_b_sl));
-        if drive <= 0.0 {
-            return 0.0;
-        }
-        // Strictly interior edges `[la_hi .. rb_lo]` with zero dead zone between anchors and interior.
-        let int_lo = la_hi.min(b);
-        let int_hi = rb_lo.max(int_lo);
-        let interior = -0.5
-            * ((self.prefix_tr[int_hi] - self.prefix_tr[int_lo])
-                + (self.prefix_tl[int_hi] - self.prefix_tl[int_lo]));
-        let d_bins = (b - a) as f64;
-        let d_kb = (d_bins * (self.resolution.max(1) as f64) / 1_000.0).max(1.0);
-        drive * interior.exp() * d_kb.powf(-self.beta_ap) * (-d_bins / self.lambda_bins).exp()
+        let x_bb = p_a_left * p_b_right;
+        let x_sb = p_a_sr * p_b_sl + 0.4 * (p_a_sr * p_b_right + p_a_left * p_b_sl);
+        (x_bb, x_sb)
     }
 
     /// Total edge barrier vector `tau_left + tau_right`.
@@ -348,6 +392,9 @@ fn empty_model(
         prefix_tl: vec![0.0; n],
         gamma_right: vec![0.0; n],
         gamma_left: vec![0.0; n],
+        gamma_right_eff: vec![0.0; n],
+        gamma_left_eff: vec![0.0; n],
+        stripe_transverse_weights: Vec::new(),
         active_right_stripes: Vec::new(),
         active_left_stripes: Vec::new(),
         beta_st: cfg.beta_st,
@@ -477,10 +524,11 @@ fn fit_single_scale(
         refine_eta(mat, mask, &mut m);
     }
 
-    // --- Stage 3: Directional Extrusion Stripes `(gamma_right, gamma_left)` + Processivity `lambda` + Polarity Split ---
+    // --- Stage 3: Directional Extrusion Stripes `(gamma_right, gamma_left)` + Processivity `lambda` + Transverse Width + Polarity Split ---
     // Always scans all valid bins (including short `3–150 kb` promoter/sub-TAD stripes on fine grid!).
     let flanks = fit_directional_stripes(mat, mask, &mut m, cfg);
     estimate_lambda_from_stripes(mat, mask, &mut m);
+    fit_stripe_transverse_profile(mat, mask, &mut m);
     refine_barrier_polarity(mask, &mut m, &flanks);
 
     // Final model-conditioned damped NB-Sinkhorn sweep (conditional on `M_bg + M_stripe` so hubs/stripes
@@ -1028,8 +1076,11 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
         }
     }
 
-    // Include distal zero-count pixels along sparse active stripes (`gamma > 0`, `w_near < d <= max_d`).
-    for &i in &m.active_right_stripes {
+    // Include distal zero-count pixels along sparse active (and transverse-broadened) stripes (`w_near < d <= max_d`).
+    for i in 0..n {
+        if m.gamma_right_eff[i] <= 0.0 {
+            continue;
+        }
         let vi = m.v[i];
         if vi <= 0.0 {
             continue;
@@ -1058,7 +1109,10 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
             den[j] += w * vi * (bg + st) - vi * bg;
         }
     }
-    for &j in &m.active_left_stripes {
+    for j in 0..n {
+        if m.gamma_left_eff[j] <= 0.0 {
+            continue;
+        }
         let vj = m.v[j];
         if vj <= 0.0 || j <= w_near {
             continue;
@@ -1068,7 +1122,7 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
         let ju = j as u32;
         for i in i_lo..=i_hi {
             let vi = m.v[i];
-            if vi <= 0.0 || m.gamma_right[i] > 0.0 {
+            if vi <= 0.0 || m.gamma_right_eff[i] > 0.0 {
                 continue;
             }
             // Skip distal nonzero pixels (already included in the Exact Zone pass above!).
@@ -1109,6 +1163,12 @@ fn damped_nb_sinkhorn_step(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D, cf
         *slot *= g2;
     }
     for slot in &mut m.gamma_left {
+        *slot *= g2;
+    }
+    for slot in &mut m.gamma_right_eff {
+        *slot *= g2;
+    }
+    for slot in &mut m.gamma_left_eff {
         *slot *= g2;
     }
 }
@@ -1406,8 +1466,10 @@ struct FlankStats {
 
 /// Shared, mathematically symmetric 1D directional stripe profiler (`(v_base, gamma)` joint LRT
 /// with `>= 55%` shaft continuity and top-25% focal-dot trimming so E-P checkerboards cannot fake stripes).
+#[allow(clippy::too_many_arguments)]
 fn fit_stripe_1d_profile(
     rows: &[(f64, f64, f64, f64)], // (y, bg_no_v, basis_no_v, phi)
+    n_cont_rows: usize,
     v_cur: f64,
     v_base: f64,
     opp_y_sum: f64,
@@ -1418,12 +1480,18 @@ fn fit_stripe_1d_profile(
     if rows.len() < 5 {
         return (0.0, v_cur);
     }
-    // Check shaft continuity on resolution-invariant `~5 kb` blocks so sparse sub-kb zeros
-    // along a real extrusion stripe don't suppress sensitivity, while isolated E-P dots still fail!
+    // Check shaft continuity on resolution-invariant `~5 kb` blocks over the proximal intra-TAD shaft
+    // (`d <= 300 kb`, before strong opposing barriers) so long `lambda` (e.g., WAPL depletion) never
+    // dilutes continuity with empty distal Mb stretches while isolated E-P dots still fail!
+    let cont_slice = if n_cont_rows >= 5 {
+        &rows[..n_cont_rows.min(rows.len())]
+    } else {
+        rows
+    };
     let blk = cont_block_bins.max(1);
     let mut n_blk_pos = 0usize;
     let mut n_blk_tot = 0usize;
-    for chunk in rows.chunks(blk) {
+    for chunk in cont_slice.chunks(blk) {
         let mut sy = 0.0;
         let mut sm = 0.0;
         for &(y, bg_nv, _, _) in chunk {
@@ -1592,6 +1660,7 @@ fn fit_directional_stripes(
     }
 
     let cont_block_bins = (5_000u64 / m.resolution.max(1)).clamp(1, 25) as usize;
+    let w_cont = ((300_000u64 / m.resolution.max(1)) as usize).clamp(ignore_d + 4, w_stripe);
     // 1. Rightward stripes `gamma_right[i]`.
     let right_res: Vec<(f64, f64)> = (0..n)
         .into_par_iter()
@@ -1626,6 +1695,7 @@ fn fit_directional_stripes(
             }
             let j_end = (i + w_stripe).min(n - 1);
             let mut rows_r: Vec<(f64, f64, f64, f64)> = Vec::new();
+            let mut n_cont_rows = 0usize;
             for j in (i + ignore_d)..=j_end {
                 let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
                     let v = cnts[p_idx] as f64;
@@ -1640,17 +1710,22 @@ fn fit_directional_stripes(
                 }
                 let d = j - i;
                 let df = d as f64;
+                let dt_bar = m.prefix_tr[j] - m.prefix_tr[i];
                 let bg_no_v = vj * m.bg_rate(i, j);
                 let basis_no_v = vj
-                    * (-(m.prefix_tr[j] - m.prefix_tr[i])).exp()
+                    * (-dt_bar).exp()
                     * df.powf(-m.beta_st)
                     * (-df / m.lambda_bins).exp();
                 if basis_no_v > 1e-18 {
                     rows_r.push((y, bg_no_v, basis_no_v, m.phi_at(d)));
+                    if d <= w_cont && dt_bar <= 1.5 {
+                        n_cont_rows = rows_r.len();
+                    }
                 }
             }
             fit_stripe_1d_profile(
                 &rows_r,
+                n_cont_rows,
                 vi_cur,
                 v_base,
                 left_y_sum[i],
@@ -1692,7 +1767,8 @@ fn fit_directional_stripes(
             let i_lo = j.saturating_sub(w_stripe);
             let i_hi = j - ignore_d;
             let mut rows_l: Vec<(f64, f64, f64, f64)> = Vec::new();
-            for i in i_lo..=i_hi {
+            let mut n_cont_rows = 0usize;
+            for i in (i_lo..=i_hi).rev() {
                 let vi = m.v[i];
                 if !mask.valid[i] || vi <= 0.0 {
                     continue;
@@ -1700,17 +1776,22 @@ fn fit_directional_stripes(
                 let y = mat.get(i, j);
                 let d = j - i;
                 let df = d as f64;
+                let dt_bar = m.prefix_tl[j] - m.prefix_tl[i];
                 let bg_no_v = vi * m.bg_rate(i, j);
                 let basis_no_v = vi
-                    * (-(m.prefix_tl[j] - m.prefix_tl[i])).exp()
+                    * (-dt_bar).exp()
                     * df.powf(-m.beta_st)
                     * (-df / m.lambda_bins).exp();
                 if basis_no_v > 1e-18 {
                     rows_l.push((y, bg_no_v, basis_no_v, m.phi_at(d)));
+                    if d <= w_cont && dt_bar <= 1.5 {
+                        n_cont_rows = rows_l.len();
+                    }
                 }
             }
             fit_stripe_1d_profile(
                 &rows_l,
+                n_cont_rows,
                 vj_cur,
                 v_base,
                 right_y_sum[j],
@@ -1759,75 +1840,169 @@ fn fit_directional_stripes(
     }
 }
 
-/// Fit global cohesin extrusion processivity `lambda_bins` (`[40 kb, 1.5 Mb]`) via 1D NB
-/// log-likelihood profile along active rightward and leftward stripe shafts.
+/// Fit global cohesin extrusion processivity `lambda_bins` via 1D NB log-likelihood profile
+/// along BOTH active rightward and leftward stripe shafts, trimming focal corner-loop dots
+/// (top-20% excess + `±3 kb` around opposing stripe anchors) so corner peaks never pull `lambda`
+/// to the upper boundary!
 fn estimate_lambda_from_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
     let n_stripes = m.active_right_stripes.len() + m.active_left_stripes.len();
-    if n_stripes < 3 {
+    if n_stripes < 2 {
         return;
     }
     let res = m.resolution.max(1) as f64;
     let max_d = m.max_dist_bins;
     let ignore_d = m.ignore_diags;
-    let lam_candidates_bp = [
-        40_000.0, 60_000.0, 90_000.0, 125_000.0, 175_000.0, 250_000.0, 350_000.0, 500_000.0,
-        750_000.0, 1_100_000.0, 1_500_000.0,
-    ];
-    let old_lam = m.lambda_bins;
-    let w_eval = ((2.5 * old_lam).round() as usize).clamp(ignore_d + 4, max_d);
+    let w_corner = (3_000u64 / m.resolution.max(1)).clamp(1, 10) as usize;
+    let w_eval = ((1_500_000u64 / m.resolution.max(1)) as usize).clamp(ignore_d + 4, max_d);
 
-    let mut best_lam = old_lam;
-    let mut best_ll = f64::NEG_INFINITY;
-    for &lam_bp in &lam_candidates_bp {
-        let lam_b = (lam_bp / res).max(10.0);
-        // Gather `(y, bg_mu, unit_st, phi)` along active rightward stripes so we profile-optimize
-        // a single scalar amplitude multiplier `c_amp > 0` for each candidate `lam_b` (preventing
-        // L1 amplitude shrinkage from pushing `lambda` to the upper boundary!).
-        let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new();
-        for &i in m.active_right_stripes.iter().take(64) {
-            let vi = m.v[i];
-            if vi <= 0.0 {
-                continue;
-            }
-            let gr = m.gamma_right[i];
-            let (cols, cnts) = mat.row_slice(i);
-            let mut p_idx = cols.partition_point(|&c| (c as usize) < i + ignore_d);
-            let j_end = (i + w_eval).min(mat.n_bins - 1);
-            for j in (i + ignore_d)..=j_end {
-                let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
-                    let v = cnts[p_idx] as f64;
-                    p_idx += 1;
-                    v
-                } else {
-                    0.0
-                };
-                let vj = m.v[j];
-                if !mask.valid[j] || vj <= 0.0 {
-                    continue;
-                }
-                let d = j - i;
-                let df = d as f64;
-                let bg_mu = (vi * vj * m.bg_rate(i, j)).max(1e-12);
-                let unit_st = vi
-                    * vj
-                    * gr
-                    * (-(m.prefix_tr[j] - m.prefix_tr[i])).exp()
-                    * df.powf(-m.beta_st)
-                    * (-df / lam_b).exp();
-                if unit_st > 1e-12 {
-                    pts.push((y, bg_mu, unit_st, m.phi_at(d)));
-                }
+    // Build fast anchor masks to exclude opposing-anchor corner loops along stripe shafts.
+    let mut near_left_anchor = vec![false; mat.n_bins];
+    for &j in &m.active_left_stripes {
+        let lo = j.saturating_sub(w_corner);
+        let hi = (j + w_corner).min(mat.n_bins - 1);
+        for slot in &mut near_left_anchor[lo..=hi] {
+            *slot = true;
+        }
+    }
+    let mut near_right_anchor = vec![false; mat.n_bins];
+    for &i in &m.active_right_stripes {
+        let lo = i.saturating_sub(w_corner);
+        let hi = (i + w_corner).min(mat.n_bins - 1);
+        for slot in &mut near_right_anchor[lo..=hi] {
+            *slot = true;
+        }
+    }
+
+    // Select up to 64 strongest rightward and 64 strongest leftward stripes (deterministic tie-break).
+    let mut r_sorted = m.active_right_stripes.clone();
+    r_sorted.sort_unstable_by(|&a, &b| {
+        m.gamma_right[b]
+            .total_cmp(&m.gamma_right[a])
+            .then_with(|| a.cmp(&b))
+    });
+    r_sorted.truncate(64);
+
+    let mut l_sorted = m.active_left_stripes.clone();
+    l_sorted.sort_unstable_by(|&a, &b| {
+        m.gamma_left[b]
+            .total_cmp(&m.gamma_left[a])
+            .then_with(|| a.cmp(&b))
+    });
+    l_sorted.truncate(64);
+
+    // Collect corner-trimmed `(d, y, bg_mu, base_st_no_exp, phi)` shaft observations once!
+    let mut base_pts: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    let trim_and_push = |shaft: &[(f64, f64, f64, f64, f64)],
+                         out: &mut Vec<(f64, f64, f64, f64, f64)>| {
+        if shaft.len() < 6 {
+            return;
+        }
+        let mut z_idx: Vec<(f64, usize)> = shaft
+            .iter()
+            .enumerate()
+            .map(|(k, &(_, y, bg_mu, _, _))| ((y - bg_mu) / (bg_mu + 1.0).sqrt(), k))
+            .collect();
+        z_idx.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let n_trim = ((shaft.len() / 5).max(1)).min(shaft.len().saturating_sub(4));
+        let mut trimmed = vec![false; shaft.len()];
+        for &(_, k) in z_idx.iter().take(n_trim) {
+            trimmed[k] = true;
+        }
+        for (k, &pt) in shaft.iter().enumerate() {
+            if !trimmed[k] {
+                out.push(pt);
             }
         }
-        if pts.len() < 10 {
+    };
+
+    for &i in &r_sorted {
+        let vi = m.v[i];
+        if vi <= 0.0 {
             continue;
         }
-        // Profile-optimize `c_amp > 0` via 4 damped NB Newton steps.
+        let gr = m.gamma_right[i];
+        let (cols, cnts) = mat.row_slice(i);
+        let mut p_idx = cols.partition_point(|&c| (c as usize) < i + ignore_d);
+        let j_end = (i + w_eval).min(mat.n_bins - 1);
+        let mut shaft = Vec::new();
+        for j in (i + ignore_d)..=j_end {
+            let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
+                let v = cnts[p_idx] as f64;
+                p_idx += 1;
+                v
+            } else {
+                0.0
+            };
+            let vj = m.v[j];
+            if !mask.valid[j] || vj <= 0.0 || near_left_anchor[j] {
+                continue;
+            }
+            let d = j - i;
+            let df = d as f64;
+            let bg_mu = (vi * vj * m.bg_rate(i, j)).max(1e-12);
+            // Measure pure exponential processivity `exp(-d / lambda)` without `d^{-beta_st}` or
+            // barrier-truncation confounding so short-range `d^{-beta_st}` decay cannot push `lambda`
+            // to the upper boundary and WAPL read-through directly shifts `lambda` upward!
+            let base_st = vi * vj * gr;
+            if base_st > 1e-12 {
+                shaft.push((df, y, bg_mu, base_st, m.phi_at(d)));
+            }
+        }
+        trim_and_push(&shaft, &mut base_pts);
+    }
+
+    for &j in &l_sorted {
+        let vj = m.v[j];
+        if vj <= 0.0 || j <= ignore_d {
+            continue;
+        }
+        let gl = m.gamma_left[j];
+        let i_lo = j.saturating_sub(w_eval);
+        let i_hi = j - ignore_d;
+        let mut shaft = Vec::new();
+        for i in i_lo..=i_hi {
+            let vi = m.v[i];
+            if !mask.valid[i] || vi <= 0.0 || near_right_anchor[i] {
+                continue;
+            }
+            let y = mat.get(i, j);
+            let d = j - i;
+            let df = d as f64;
+            let bg_mu = (vi * vj * m.bg_rate(i, j)).max(1e-12);
+            let base_st = vi * vj * gl;
+            if base_st > 1e-12 {
+                shaft.push((df, y, bg_mu, base_st, m.phi_at(d)));
+            }
+        }
+        trim_and_push(&shaft, &mut base_pts);
+    }
+
+    if base_pts.len() < 12 {
+        return;
+    }
+
+    let lam_candidates_bp = [
+        30_000.0, 45_000.0, 65_000.0, 90_000.0, 125_000.0, 175_000.0, 250_000.0, 350_000.0,
+        500_000.0, 750_000.0, 1_100_000.0, 1_500_000.0,
+    ];
+    let max_lam_bp = (3.0 * (max_d as f64) * res).max(250_000.0);
+    let old_lam = m.lambda_bins;
+    let mut best_lam = old_lam;
+    let mut best_ll = f64::NEG_INFINITY;
+
+    for &lam_bp in &lam_candidates_bp {
+        if lam_bp > max_lam_bp {
+            continue;
+        }
+        let lam_b = (lam_bp / res).max(10.0);
+        // Profile-optimize a single global amplitude multiplier `c_amp > 0` via 5 damped NB Newton steps
+        // ONLY for evaluating the profile likelihood of `lam_b` (never remove L1 shrinkage from `gamma`!).
         let mut c_amp = 1.0f64;
-        for _ in 0..4 {
+        for _ in 0..5 {
             let mut g = 0.0;
             let mut h = 0.0;
-            for &(y, bg_mu, u, phi) in &pts {
+            for &(df, y, bg_mu, base_st, phi) in &base_pts {
+                let u = base_st * (-df / lam_b).exp();
                 let mu = (bg_mu + c_amp * u).max(1e-12);
                 let w = 1.0 / (1.0 + phi * mu);
                 g += ((y - mu) / mu) * w * u;
@@ -1839,7 +2014,8 @@ fn estimate_lambda_from_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1
             c_amp = (c_amp + 0.8 * (g / h)).clamp(0.05, 50.0);
         }
         let mut ll = 0.0f64;
-        for &(y, bg_mu, u, phi) in &pts {
+        for &(df, y, bg_mu, base_st, phi) in &base_pts {
+            let u = base_st * (-df / lam_b).exp();
             ll += nb_loglik_kernel(y, bg_mu + c_amp * u, phi);
         }
         if ll > best_ll {
@@ -1848,6 +2024,169 @@ fn estimate_lambda_from_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1
         }
     }
     m.lambda_bins = best_lam;
+    // Conserve stripe rate at representative mid-shaft distance `d_ref` when `lambda` shifts
+    // (preserves L1 regularization; prevents longer `lambda` from inflating `mu_bg_stripe`!).
+    let d_ref = ((100_000.0 / res).min(0.4 * (max_d as f64))).max(ignore_d as f64);
+    let mass_conserve = (d_ref * (1.0 / best_lam - 1.0 / old_lam))
+        .exp()
+        .clamp(0.4, 1.5);
+    for slot in &mut m.gamma_right {
+        *slot *= mass_conserve;
+    }
+    for slot in &mut m.gamma_left {
+        *slot *= mass_conserve;
+    }
+    m.refresh_caches();
+}
+
+/// Learn the empirical monotone transverse stripe shoulder profile `w_tr[1..=r_tr]` (`<= 2.5 kb`
+/// physical half-width) directly from contact excess adjacent to active stripe anchors so finite-width
+/// 3D polymer extrusion stripes don't leak transverse shoulders into 2D focal loop FPs!
+fn fit_stripe_transverse_profile(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
+    let r_tr = (2_500u64 / m.resolution.max(1)).clamp(0, 3) as usize;
+    if r_tr == 0 || (m.active_right_stripes.is_empty() && m.active_left_stripes.is_empty()) {
+        m.stripe_transverse_weights.clear();
+        m.refresh_caches();
+        return;
+    }
+    let n = mat.n_bins;
+    let ignore_d = m.ignore_diags;
+    let w_eval = ((2.0 * m.lambda_bins).round() as usize).clamp(ignore_d + 4, m.max_dist_bins);
+
+    let mut num = vec![0.0f64; r_tr];
+    let mut den = vec![0.0f64; r_tr];
+
+    // Rightward stripe transverse shoulders (rows `i ± dt`).
+    for &i in m.active_right_stripes.iter().take(64) {
+        let gr = m.gamma_right[i];
+        if gr <= 0.0 {
+            continue;
+        }
+        for dt in 1..=r_tr {
+            for &side in &[false, true] {
+                let k = if side {
+                    if i + dt >= n {
+                        continue;
+                    }
+                    i + dt
+                } else {
+                    if i < dt {
+                        continue;
+                    }
+                    i - dt
+                };
+                if !mask.valid[k] || m.v[k] <= 0.0 || m.gamma_right[k] > 0.0 {
+                    continue;
+                }
+                let vk = m.v[k];
+                let (cols, cnts) = mat.row_slice(k);
+                let mut p_idx = cols.partition_point(|&c| (c as usize) < k + ignore_d);
+                let j_end = (k + w_eval).min(n - 1);
+                for j in (k + ignore_d)..=j_end {
+                    let y = if p_idx < cols.len() && (cols[p_idx] as usize) == j {
+                        let v = cnts[p_idx] as f64;
+                        p_idx += 1;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let vj = m.v[j];
+                    if !mask.valid[j] || vj <= 0.0 {
+                        continue;
+                    }
+                    let d = j - k;
+                    let df = d as f64;
+                    let bg_mu = vk * vj * m.bg_rate(k, j);
+                    let st_full = vk
+                        * vj
+                        * gr
+                        * (-(m.prefix_tr[j] - m.prefix_tr[k])).exp()
+                        * df.powf(-m.beta_st)
+                        * (-df / m.lambda_bins).exp();
+                    if st_full <= 1e-9 {
+                        continue;
+                    }
+                    let w_nb = 1.0 / (1.0 + m.phi_at(d) * (bg_mu + 0.5 * st_full));
+                    // Huber-cap per-pixel excess at `3 * st_full` so focal corner dots don't inflate `w_tr`.
+                    let ex = (y - bg_mu).clamp(-2.0 * st_full, 2.5 * st_full);
+                    num[dt - 1] += w_nb * ex;
+                    den[dt - 1] += w_nb * st_full;
+                }
+            }
+        }
+    }
+
+    // Leftward stripe transverse shoulders (cols `j ± dt`).
+    for &j in m.active_left_stripes.iter().take(64) {
+        let gl = m.gamma_left[j];
+        if gl <= 0.0 || j <= ignore_d {
+            continue;
+        }
+        for dt in 1..=r_tr {
+            for &side in &[false, true] {
+                let k = if side {
+                    if j + dt >= n {
+                        continue;
+                    }
+                    j + dt
+                } else {
+                    if j < dt {
+                        continue;
+                    }
+                    j - dt
+                };
+                if k <= ignore_d || !mask.valid[k] || m.v[k] <= 0.0 || m.gamma_left[k] > 0.0 {
+                    continue;
+                }
+                let vk = m.v[k];
+                let i_lo = k.saturating_sub(w_eval);
+                let i_hi = k - ignore_d;
+                for i in i_lo..=i_hi {
+                    let vi = m.v[i];
+                    if !mask.valid[i] || vi <= 0.0 {
+                        continue;
+                    }
+                    let y = mat.get(i, k);
+                    let d = k - i;
+                    let df = d as f64;
+                    let bg_mu = vi * vk * m.bg_rate(i, k);
+                    let st_full = vi
+                        * vk
+                        * gl
+                        * (-(m.prefix_tl[k] - m.prefix_tl[i])).exp()
+                        * df.powf(-m.beta_st)
+                        * (-df / m.lambda_bins).exp();
+                    if st_full <= 1e-9 {
+                        continue;
+                    }
+                    let w_nb = 1.0 / (1.0 + m.phi_at(d) * (bg_mu + 0.5 * st_full));
+                    let ex = (y - bg_mu).clamp(-2.0 * st_full, 2.5 * st_full);
+                    num[dt - 1] += w_nb * ex;
+                    den[dt - 1] += w_nb * st_full;
+                }
+            }
+        }
+    }
+
+    let mut weights = vec![0.0f64; r_tr];
+    let res_f = m.resolution.max(1) as f64;
+    let mut prev_cap = 0.60f64;
+    for dt in 0..r_tr {
+        // Physical Gaussian envelope (`sigma_tr = 1.2 kb`) caps transverse shoulders so stripes
+        // absorb `±1–2 kb` polymer blur without forming a flat multi-kb wall over adjacent loops.
+        let dt_bp = ((dt + 1) as f64) * res_f;
+        let phys_cap = (-0.5 * (dt_bp / 1_200.0).powi(2)).exp().min(prev_cap);
+        let w = if den[dt] > 10.0 {
+            (num[dt] / den[dt]).clamp(0.0, phys_cap)
+        } else {
+            0.0
+        };
+        let w_clean = if w >= 0.08 { w } else { 0.0 };
+        weights[dt] = w_clean;
+        prev_cap = w_clean;
+    }
+    m.stripe_transverse_weights = weights;
+    m.refresh_caches();
 }
 
 /// Split each active barrier `tau_k = tau_left[k] + tau_right[k]` into directional components

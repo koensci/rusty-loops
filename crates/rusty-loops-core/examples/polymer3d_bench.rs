@@ -156,7 +156,12 @@ fn simulate_decorrelated_3d_contacts(opts: SimOpts) -> BandMatrix {
 
                 let step_1d = |extruders: &mut [Extruder], rng: &mut Rng64| {
                     for ex in extruders.iter_mut() {
-                        if rng.uniform() < opts.p_unload {
+                        // Unload stochastically OR upon reaching polymer ends (prevents artificial
+                        // boundary-trap super-loops at beads 0 and N_BEADS-1, matching Polychrom!).
+                        if rng.uniform() < opts.p_unload
+                            || ex.left <= 1
+                            || ex.right + 1 >= N_BEADS
+                        {
                             let c = 10 + (rng.next_u64() as usize) % (N_BEADS - 20);
                             ex.left = c;
                             ex.right = (c + 2).min(N_BEADS - 1);
@@ -556,6 +561,43 @@ fn main() {
         })
         .count();
     let fp_calls = out_wt.loops.len() - tp_calls;
+    if fp_calls > 0 {
+        println!("\n--- WT False Positives Breakdown (n={fp_calls}) ---");
+        let mut on_stripe = 0usize;
+        let mut near_spike = 0usize;
+        let mut other = 0usize;
+        for l in &out_wt.loops {
+            let a = l.bin1 as usize;
+            let b = l.bin2 as usize;
+            let is_tp = TRUE_CTCF_LOOPS
+                .iter()
+                .chain(TRUE_EP_LOOPS.iter())
+                .any(|&(ta, tb)| a.abs_diff(ta) <= 3 && b.abs_diff(tb) <= 3);
+            if is_tp {
+                continue;
+            }
+            let is_stripe = CTCF_FWD.iter().any(|&c| a.abs_diff(c) <= 4 && b > c)
+                || CTCF_REV.iter().any(|&c| b.abs_diff(c) <= 4 && a < c);
+            let is_spk = SPIKES
+                .iter()
+                .any(|&(sa, sb)| a.abs_diff(sa) <= 4 && b.abs_diff(sb) <= 4);
+            let tag = if is_spk {
+                near_spike += 1;
+                "SPIKE"
+            } else if is_stripe {
+                on_stripe += 1;
+                "STRIPE"
+            } else {
+                other += 1;
+                "OTHER"
+            };
+            println!(
+                "  FP [{tag:6}] ({:3},{:3}) d={:3} obs={:5.0} mu0={:5.1} f={:.3} lrt={:6.1} halo={:.2} comp={}",
+                a, b, b - a, l.summit_obs, l.summit_mu0, l.rel_occupancy, l.lrt, l.halo_deviance_frac, l.component_tethers
+            );
+        }
+        println!("  FP categories: STRIPE={on_stripe}, SPIKE={near_spike}, OTHER={other}");
+    }
     let n_truth = TRUE_CTCF_LOOPS.len() + TRUE_EP_LOOPS.len();
     let rec = ((ctcf_wt + ep_wt) as f64) / (n_truth as f64);
     let prec = if !out_wt.loops.is_empty() {
