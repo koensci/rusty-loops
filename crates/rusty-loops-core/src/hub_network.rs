@@ -393,12 +393,13 @@ pub(crate) fn solve_hub_network(
         let ke = k_final[e];
         let d_mod = (g_final[u * k + u] + g_final[v * k + v] - 2.0 * g_final[u * k + v]).max(0.0);
 
+        let d_lo_clamp = d_mod.min(d0_uv);
         let d_bystander = if ke <= 1e-12 {
             d_mod.clamp(0.0, d0_uv)
         } else {
             let denom = 1.0 - ke * d_mod;
             if denom > 1e-6 {
-                (d_mod / denom).clamp(d_mod, d0_uv)
+                (d_mod / denom).clamp(d_lo_clamp, d0_uv)
             } else {
                 // Exact $O(K^3)$ Cholesky fallback when Sherman–Morrison approaches cancellation.
                 let l_full = l_full_opt.get_or_insert_with(|| {
@@ -420,7 +421,7 @@ pub(crate) fn solve_hub_network(
                 l_minus[u * k + v] += ke;
                 l_minus[v * k + u] += ke;
                 if let Some((gm, _)) = pseudoinverse_and_logdet_rank_km1(&l_minus, k) {
-                    (gm[u * k + u] + gm[v * k + v] - 2.0 * gm[u * k + v]).clamp(d_mod, d0_uv)
+                    (gm[u * k + u] + gm[v * k + v] - 2.0 * gm[u * k + v]).clamp(d_lo_clamp, d0_uv)
                 } else {
                     d0_uv
                 }

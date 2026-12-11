@@ -147,8 +147,11 @@ fn main() -> Result<()> {
         .init();
 
     if let Some(t) = cli.threads {
+        if t == 0 {
+            bail!("--threads must be >= 1");
+        }
         rayon::ThreadPoolBuilder::new()
-            .num_threads(t.max(1))
+            .num_threads(t)
             .build_global()
             .context("Failed to initialize Rayon thread pool")?;
     }
@@ -207,8 +210,9 @@ fn main() -> Result<()> {
     let mut dedup_chroms = Vec::new();
     let mut seen_chroms = HashSet::new();
     for c in &cli.chroms {
-        if seen_chroms.insert(c.clone()) {
-            dedup_chroms.push(c.clone());
+        let trimmed = c.trim();
+        if !trimmed.is_empty() && seen_chroms.insert(trimmed.to_string()) {
+            dedup_chroms.push(trimmed.to_string());
         }
     }
 
@@ -291,13 +295,21 @@ fn main() -> Result<()> {
         Ok(())
     };
 
-    if is_pairs {
+    let effective_res = if is_pairs {
         let res = cli
             .resolution
             .context("--resolution is required for .pairs/.pairs.gz inputs")?;
         let max_dist_bp = cli
             .max_dist_bp
             .unwrap_or(if res <= 2_000 { 2_000_000 } else { 5_000_000 });
+        if max_dist_bp < res {
+            bail!("--max-dist ({max_dist_bp}) must be >= resolution ({res})");
+        }
+        if let Some(mn) = cli.min_dist_bp
+            && mn >= max_dist_bp
+        {
+            bail!("--min-dist ({mn}) must be strictly less than effective --max-dist ({max_dist_bp})");
+        }
         let max_dist_bins = (max_dist_bp / res.max(1)) as usize;
         let chrom_sizes = match &cli.chrom_sizes {
             Some(p) => read_chrom_sizes(p)?,
@@ -316,12 +328,21 @@ fn main() -> Result<()> {
             let r = call_chrom_biophysical(&bundle, &cfg);
             record_chrom(r)?;
         }
+        res
     } else {
         let reader = CoolerReader::open(&cli.input, cli.resolution)?;
         let res = reader.resolution();
         let max_dist_bp = cli
             .max_dist_bp
             .unwrap_or(if res <= 2_000 { 2_000_000 } else { 5_000_000 });
+        if max_dist_bp < res {
+            bail!("--max-dist ({max_dist_bp}) must be >= resolution ({res})");
+        }
+        if let Some(mn) = cli.min_dist_bp
+            && mn >= max_dist_bp
+        {
+            bail!("--min-dist ({mn}) must be strictly less than effective --max-dist ({max_dist_bp})");
+        }
         let max_dist_bins = (max_dist_bp / res.max(1)) as usize;
         let load_opts = CoolerLoadOptions {
             weight_name: cli.weight_name.clone(),
@@ -348,7 +369,8 @@ fn main() -> Result<()> {
             let r = call_chrom_biophysical(&bundle, &cfg);
             record_chrom(r)?;
         }
-    }
+        res
+    };
 
     if let Some(ref mut w) = barriers_writer {
         w.flush()?;
@@ -373,7 +395,9 @@ fn main() -> Result<()> {
     if let Some(ref p) = cli.sv_out {
         write_sv_bedpe(BufWriter::new(File::create(p)?), &all_svs)?;
     }
-    if let (Some(p), Some(pool)) = (&cli.scaling_out, &ps_pool) {
+    if let Some(ref p) = cli.scaling_out {
+        let empty_pool = GenomePsPool::new(effective_res.max(1), 2);
+        let pool = ps_pool.as_ref().unwrap_or(&empty_pool);
         write_scaling_tsv(BufWriter::new(File::create(p)?), pool, &cfg.scaling)?;
     }
 

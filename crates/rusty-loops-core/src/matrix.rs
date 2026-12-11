@@ -186,7 +186,7 @@ impl BandMatrix {
     /// (e.g., `factor = 5` aggregates `1 kb -> 5 kb` in a few milliseconds).
     ///
     /// Self-bin pairs (`ci == cj`) are dropped (`d = 0`), and `coarse_max_dist`
-    /// is set to `ceil(max_dist_bins / factor)`.
+    /// is set to the complete-diagonal bound `((max_dist_bins + 1) / factor).saturating_sub(1).max(1)`.
     pub fn coarsen(&self, factor: usize) -> Self {
         assert!(factor >= 1, "coarsen factor must be >= 1");
         if factor == 1 {

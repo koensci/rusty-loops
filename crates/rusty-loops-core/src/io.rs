@@ -14,6 +14,7 @@ use tracing::{debug, info};
 
 use crate::matrix::{BandMatrix, BinMask, ChromBundle, CoarseCisMatrix};
 
+#[cfg(any(feature = "hdf5-pure", feature = "hdf5-c"))]
 const PIXEL_READ_CHUNK: u64 = 500_000;
 #[cfg(feature = "hdf5-pure")]
 const CSR_GROW_STEP: usize = 4_000_000;
@@ -189,6 +190,7 @@ impl Default for CoolerLoadOptions {
 }
 
 pub struct CoolerReader {
+    #[allow(dead_code)]
     uri: CoolerUri,
     resolution: u64,
     chroms: Vec<ChromInfo>,
@@ -208,6 +210,7 @@ pub struct CoolerReader {
 
 impl CoolerReader {
     pub fn open(uri: &str, resolution: Option<u64>) -> Result<Self, IoError> {
+        #[allow(unused_mut)]
         let mut parsed = CoolerUri::parse(uri, resolution)?;
 
         #[cfg(feature = "hdf5-pure")]
@@ -301,14 +304,13 @@ impl CoolerReader {
                 parsed.group.as_str()
             };
             let base_group = file.group(grp_path)?;
-            let res_bp = resolution
-                .or_else(|| {
-                    base_group
-                        .attr("bin-size")
-                        .ok()
-                        .and_then(|a| a.read_scalar::<i64>().ok())
-                        .and_then(|v| u64::try_from(v).ok())
-                })
+            let res_bp = base_group
+                .attr("bin-size")
+                .ok()
+                .and_then(|a| a.read_scalar::<i64>().ok())
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .or(resolution)
                 .ok_or_else(|| {
                     IoError::InvalidCoolerUri("Could not determine Cooler bin-size".into())
                 })?;
@@ -327,6 +329,12 @@ impl CoolerReader {
                 .read_1d()?
                 .into_iter()
                 .collect();
+            if lengths.len() < names_raw.len() || offsets.len() <= names_raw.len() {
+                return Err(IoError::InvalidCoolerUri(
+                    "Corrupt Cooler: chroms/name, chroms/length, and indexes/chrom_offset lengths mismatch"
+                        .into(),
+                ));
+            }
             let mut chroms = Vec::with_capacity(names_raw.len());
             for (idx, name) in names_raw.into_iter().enumerate() {
                 chroms.push(ChromInfo {
@@ -401,12 +409,38 @@ impl CoolerReader {
             self.file.group(&self.uri.group)?
         };
         let n_bins = info.n_bins();
+        if n_bins == 0 {
+            let matrix = BandMatrix::from_triplets(
+                info.name.clone(),
+                info.length,
+                self.resolution,
+                0,
+                opts.max_dist_bins,
+                &[],
+            );
+            let ignore_default = BinMask::default_ignore_diags(self.resolution);
+            return Ok(ChromBundle {
+                matrix,
+                mask: BinMask {
+                    valid: Vec::new(),
+                    cooler_weight: None,
+                    ignore_diags: ignore_default,
+                },
+                coarse_cis: None,
+            });
+        }
         let bin_start = info.bin_start as u64;
         let bin_end = info.bin_end as u64;
 
         let offsets = self
             .ds_bin1_off
             .read_i64_region(&[bin_start], &[(n_bins as u64) + 1])?;
+        if offsets.len() <= n_bins || offsets[0] < 0 || offsets[n_bins] < offsets[0] {
+            return Err(IoError::InvalidCoolerUri(format!(
+                "Corrupt Cooler bin1_offset for chromosome '{}'",
+                info.name
+            )));
+        }
         let pix_start = offsets[0] as u64;
         let pix_end = offsets[n_bins] as u64;
         let total_pix = pix_end.saturating_sub(pix_start);
@@ -624,12 +658,38 @@ impl CoolerReader {
         };
         let grp = self.file.group(grp_path)?;
         let n_bins = info.n_bins();
+        if n_bins == 0 {
+            let matrix = BandMatrix::from_triplets(
+                info.name.clone(),
+                info.length,
+                self.resolution,
+                0,
+                opts.max_dist_bins,
+                &[],
+            );
+            let ignore_default = BinMask::default_ignore_diags(self.resolution);
+            return Ok(ChromBundle {
+                matrix,
+                mask: BinMask {
+                    valid: Vec::new(),
+                    cooler_weight: None,
+                    ignore_diags: ignore_default,
+                },
+                coarse_cis: None,
+            });
+        }
         let bin_start = info.bin_start;
         let bin_end = info.bin_end;
         let offsets: Vec<i64> = grp
             .dataset("indexes/bin1_offset")?
             .read_slice_1d(bin_start..=bin_end)?
             .to_vec();
+        if offsets.len() <= n_bins || offsets[0] < 0 || offsets[n_bins] < offsets[0] {
+            return Err(IoError::InvalidCoolerUri(format!(
+                "Corrupt Cooler bin1_offset for chromosome '{}'",
+                info.name
+            )));
+        }
         let pix_start = offsets[0] as usize;
         let pix_end = offsets[n_bins] as usize;
         let ds_b1 = grp.dataset("pixels/bin1_id")?;

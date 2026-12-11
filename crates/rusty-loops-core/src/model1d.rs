@@ -319,7 +319,9 @@ impl Model1D {
             .fold(0.0f64, f64::max);
 
         // Normalize L1 stripe amplitudes into dimensionless `[0, 1]` launch probabilities using `P0(10 kb)`.
-        let d_ref = ((10_000u64 / res) as usize).clamp(self.ignore_diags.max(1), self.max_dist_bins);
+        let max_d_ref = self.max_dist_bins.max(1);
+        let d_lo_ref = self.ignore_diags.max(1).min(max_d_ref);
+        let d_ref = ((10_000u64 / res) as usize).clamp(d_lo_ref, max_d_ref);
         let p_ref = self.p0.get(d_ref).copied().unwrap_or(1.0).max(1e-9);
         let st_scale = (d_ref as f64).powf(-self.beta_st) / p_ref;
         let p_a_sr = 1.0 - (-(ga_r * st_scale)).exp();
@@ -358,7 +360,7 @@ pub fn fit_model_1d(bundle: &ChromBundle, cfg: &Model1DConfig) -> Model1D {
         vec![0.0; n]
     };
 
-    if n < 8 || mat.nnz() == 0 || mask.n_valid() < 4 {
+    if n < 8 || mat.max_dist_bins < 2 || mat.nnz() == 0 || mask.n_valid() < 4 {
         return empty_model(n, res, mat.max_dist_bins, mask.ignore_diags, c_fine, cfg);
     }
 
@@ -377,29 +379,33 @@ pub fn fit_model_1d(bundle: &ChromBundle, cfg: &Model1DConfig) -> Model1D {
             cooler_weight: None,
             ignore_diags: BinMask::default_ignore_diags(coarse_mat.resolution),
         };
-        let c_coarse: Vec<f64> = (0..coarse_mat.n_bins)
-            .map(|ci| {
-                let s = ci * factor;
-                let e = ((ci + 1) * factor).min(n);
-                let len = (e - s).max(1) as f64;
-                c_fine[s..e].iter().sum::<f64>() / len
-            })
-            .collect();
+        if coarse_mat.nnz() > 0
+            && coarse_mask.n_valid() >= 4
+            && coarse_mat.max_dist_bins >= coarse_mask.ignore_diags + 4
+        {
+            let c_coarse: Vec<f64> = (0..coarse_mat.n_bins)
+                .map(|ci| {
+                    let s = ci * factor;
+                    let e = ((ci + 1) * factor).min(n);
+                    let len = (e - s).max(1) as f64;
+                    c_fine[s..e].iter().sum::<f64>() / len
+                })
+                .collect();
 
-        let coarse_model = fit_single_scale(&coarse_mat, &coarse_mask, c_coarse, None, cfg);
-        debug!(
-            chrom = %mat.chrom,
-            coarse_res = coarse_mat.resolution,
-            kappa1 = coarse_model.kappa1,
-            eta = coarse_model.eta,
-            n_barriers = coarse_model.tau_left.iter().zip(&coarse_model.tau_right).filter(|&(l, r)| l + r > 0.0).count(),
-            n_stripes = coarse_model.active_right_stripes.len() + coarse_model.active_left_stripes.len(),
-            "Completed coarse 3-stage 1D multigrid fit"
-        );
-        fit_single_scale(mat, mask, c_fine, Some((&coarse_model, factor)), cfg)
-    } else {
-        fit_single_scale(mat, mask, c_fine, None, cfg)
+            let coarse_model = fit_single_scale(&coarse_mat, &coarse_mask, c_coarse, None, cfg);
+            debug!(
+                chrom = %mat.chrom,
+                coarse_res = coarse_mat.resolution,
+                kappa1 = coarse_model.kappa1,
+                eta = coarse_model.eta,
+                n_barriers = coarse_model.tau_left.iter().zip(&coarse_model.tau_right).filter(|&(l, r)| l + r > 0.0).count(),
+                n_stripes = coarse_model.active_right_stripes.len() + coarse_model.active_left_stripes.len(),
+                "Completed coarse 3-stage 1D multigrid fit"
+            );
+            return fit_single_scale(mat, mask, c_fine, Some((&coarse_model, factor)), cfg);
+        }
     }
+    fit_single_scale(mat, mask, c_fine, None, cfg)
 }
 
 fn empty_model(
@@ -871,7 +877,7 @@ fn estimate_kappa1(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
 /// `E[(R1 - R2)^2 - 0.5*(R1 + R2)*(1/a1 + 1/a2)] = 2 * phi * M_true^2`,
 /// `E[2 * R1 * R2] = 2 * M_true^2` — canceling unmodeled TAD/compartment baseline shifts!
 ///
-/// Outlier pairs straddling sharp CTCF walls or focal summits are Huber-trimmed at `3.5 sigma`,
+/// Outlier pairs straddling sharp CTCF walls or focal summits are Winsorized at `4.5 sigma`,
 /// and slab-partitioned for 100% determinism across thread counts.
 fn estimate_phi_by_dist(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
     let n = mat.n_bins;
@@ -962,6 +968,9 @@ fn estimate_phi_by_dist(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
             raw_phi[d] = last_phi;
         }
     }
+    if max_d == 0 {
+        return;
+    }
     m.phi[0] = raw_phi[1];
     for (d, slot) in m.phi.iter_mut().enumerate().take(max_d + 1).skip(1) {
         let hw = ((d as f64) * 0.25).round().max(2.0) as usize;
@@ -974,7 +983,10 @@ fn estimate_phi_by_dist(mat: &BandMatrix, mask: &BinMask, m: &mut Model1D) {
 
 /// Estimate global excluded-volume scaling exponent `alpha_psf in [1.0, 1.5]` from `P0(s)` on `10–200 kb`.
 fn estimate_alpha_psf(p0: &[f64], res: u64, max_d: usize) -> f64 {
-    let d_lo = ((10_000u64 / res.max(1)) as usize).clamp(2, max_d);
+    if max_d < 3 {
+        return 1.2;
+    }
+    let d_lo = ((10_000u64 / res.max(1)) as usize).clamp(2, max_d - 1);
     let d_hi = ((200_000u64 / res.max(1)) as usize).clamp(d_lo + 1, max_d);
     let mut sx = 0.0;
     let mut sy = 0.0;
@@ -1222,9 +1234,13 @@ fn barrier_proximal_step(
     }
     let max_d = m.max_dist_bins;
     let ignore_d = m.ignore_diags;
+    if max_d <= ignore_d {
+        return;
+    }
     // On cold start (before `P0` rises above cross-TAD average), focus initial barrier birth on
     // TAD-scale separations (`<= 300 kb`) so long-range cross-TAD dilution cannot cancel insulation dips.
-    let tad_scale_bins = ((300_000u64 / m.resolution.max(1)) as usize).clamp(ignore_d + 4, max_d);
+    let lo_tad = (ignore_d + 4).min(max_d);
+    let tad_scale_bins = ((300_000u64 / m.resolution.max(1)) as usize).clamp(lo_tad, max_d);
     let w_eff_near = if is_cold_start {
         m.w_near.min(tad_scale_bins)
     } else {
@@ -1703,7 +1719,16 @@ fn fit_directional_stripes(
     let n = mat.n_bins;
     let max_d = m.max_dist_bins;
     let ignore_d = m.ignore_diags;
-    let w_stripe = ((3.0 * m.lambda_bins).round() as usize).clamp(ignore_d + 4, max_d);
+    if max_d <= ignore_d {
+        return FlankStats {
+            left_y: vec![0.0; n],
+            left_m: vec![0.0; n],
+            right_y: vec![0.0; n],
+            right_m: vec![0.0; n],
+        };
+    }
+    let lo_st = (ignore_d + 4).min(max_d);
+    let w_stripe = ((3.0 * m.lambda_bins).round() as usize).clamp(lo_st, max_d);
 
     // Sliced deterministic slab reduction for flank sums (O(N + w_stripe) RAM even at 200 bp!).
     type FlankSlab = (usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
@@ -1773,7 +1798,8 @@ fn fit_directional_stripes(
 
     let cont_block_bins = (5_000u64 / m.resolution.max(1)).clamp(1, 25) as usize;
     let dil_bins = (1_500u64 / m.resolution.max(1)).clamp(0, 2) as usize;
-    let w_cont = ((300_000u64 / m.resolution.max(1)) as usize).clamp(ignore_d + 4, w_stripe);
+    let lo_cont = (ignore_d + 4).min(w_stripe);
+    let w_cont = ((300_000u64 / m.resolution.max(1)) as usize).clamp(lo_cont, w_stripe);
 
     // Precompute per-bin shaft O/E vectors for O(1) transverse ridge contrast: a true 1D extrusion
     // stripe is a thin ridge elevated above parallel flanking rows `i ± [4..12 kb]`, whereas a 2D
@@ -2055,8 +2081,12 @@ fn estimate_lambda_from_stripes(mat: &BandMatrix, mask: &BinMask, m: &mut Model1
     let res = m.resolution.max(1) as f64;
     let max_d = m.max_dist_bins;
     let ignore_d = m.ignore_diags;
+    if max_d <= ignore_d {
+        return;
+    }
     let w_corner = (3_000u64 / m.resolution.max(1)).clamp(1, 10) as usize;
-    let w_eval = ((1_500_000u64 / m.resolution.max(1)) as usize).clamp(ignore_d + 4, max_d);
+    let lo_eval = (ignore_d + 4).min(max_d);
+    let w_eval = ((1_500_000u64 / m.resolution.max(1)) as usize).clamp(lo_eval, max_d);
 
     // Build fast anchor masks to exclude opposing-anchor corner loops along stripe shafts.
     let mut near_left_anchor = vec![false; mat.n_bins];
@@ -2309,13 +2339,34 @@ fn fit_stripe_transverse_profile(mat: &BandMatrix, mask: &BinMask, m: &mut Model
     }
     let n = mat.n_bins;
     let ignore_d = m.ignore_diags;
-    let w_eval = ((2.0 * m.lambda_bins).round() as usize).clamp(ignore_d + 4, m.max_dist_bins);
+    if m.max_dist_bins <= ignore_d {
+        m.stripe_transverse_weights.clear();
+        m.refresh_caches();
+        return;
+    }
+    let lo_tr = (ignore_d + 4).min(m.max_dist_bins);
+    let w_eval = ((2.0 * m.lambda_bins).round() as usize).clamp(lo_tr, m.max_dist_bins);
 
     let mut num = vec![0.0f64; r_tr];
     let mut den = vec![0.0f64; r_tr];
 
+    // Select top-64 strongest stripes per direction by descending `gamma` (deterministic bin tie-break)
+    // so transverse shoulder estimation is unbiased across the whole chromosome.
+    let mut top_right = m.active_right_stripes.clone();
+    top_right.sort_by(|&a, &b| {
+        m.gamma_right[b]
+            .total_cmp(&m.gamma_right[a])
+            .then_with(|| a.cmp(&b))
+    });
+    let mut top_left = m.active_left_stripes.clone();
+    top_left.sort_by(|&a, &b| {
+        m.gamma_left[b]
+            .total_cmp(&m.gamma_left[a])
+            .then_with(|| a.cmp(&b))
+    });
+
     // Rightward stripe transverse shoulders (rows `i ± dt`).
-    for &i in m.active_right_stripes.iter().take(64) {
+    for &i in top_right.iter().take(64) {
         let gr = m.gamma_right[i];
         if gr <= 0.0 {
             continue;
@@ -2375,7 +2426,7 @@ fn fit_stripe_transverse_profile(mat: &BandMatrix, mask: &BinMask, m: &mut Model
     }
 
     // Leftward stripe transverse shoulders (cols `j ± dt`).
-    for &j in m.active_left_stripes.iter().take(64) {
+    for &j in top_left.iter().take(64) {
         let gl = m.gamma_left[j];
         if gl <= 0.0 || j <= ignore_d {
             continue;
@@ -2456,7 +2507,7 @@ fn fit_stripe_transverse_profile(mat: &BandMatrix, mask: &BinMask, m: &mut Model
 /// instead of being randomly clamped by non-local residual bleed!
 fn refine_barrier_polarity(mask: &BinMask, m: &mut Model1D, flanks: &FlankStats) {
     let n = m.n_bins;
-    if n < 3 {
+    if n < 3 || m.max_dist_bins == 0 {
         return;
     }
     let w_pol = (5_000u64 / m.resolution.max(1)).clamp(1, 5) as usize;
@@ -3008,5 +3059,52 @@ mod tests {
         let (g_null, _) = fit_stripe_1d_profile(&null_rows, 60, 1.0, 1.0, 65.0, 65.0, 4.0, 1, 0);
         assert!(g_real > 0.0, "continuous 5 kb stripe should survive continuity gate, got {g_real}");
         assert_eq!(g_null, 0.0, "5 kb null must be rejected, got {g_null}");
+    }
+
+    #[test]
+    fn short_contigs_and_small_max_dist_do_not_panic() {
+        // 1. Short 9 kb unplaced scaffold at 1 kb (`n_bins = 9`, `max_d = 8 < 10_000/1000`).
+        let mut trips = Vec::new();
+        for i in 0..9usize {
+            for j in (i + 1)..9usize {
+                trips.push((i as u32, j as u32, 3.0f32));
+            }
+        }
+        let mat9 = BandMatrix::from_triplets("chrUn_short".into(), 9_000, 1_000, 9, 8, &trips);
+        let bundle9 = ChromBundle {
+            mask: BinMask {
+                valid: vec![true; 9],
+                cooler_weight: None,
+                ignore_diags: 2,
+            },
+            matrix: mat9,
+            coarse_cis: None,
+        };
+        let m9 = fit_model_1d(&bundle9, &Model1DConfig::default());
+        assert_eq!(m9.n_bins, 9);
+
+        // 2. Multigrid-eligible chromosome (`n_bins = 200`, `1 kb`) with small `--max-dist 25000`
+        //    so `coarse_max_d = 4 < coarse_ignore + 4`.
+        let mut trips2 = Vec::new();
+        for i in 0..200usize {
+            for d in 1..=25usize {
+                if i + d < 200 {
+                    trips2.push((i as u32, (i + d) as u32, (12.0 / (d as f32)).max(1.0)));
+                }
+            }
+        }
+        let mat200 = BandMatrix::from_triplets("chrSmallMaxD".into(), 200_000, 1_000, 200, 25, &trips2);
+        let bundle200 = ChromBundle {
+            mask: BinMask {
+                valid: vec![true; 200],
+                cooler_weight: None,
+                ignore_diags: 2,
+            },
+            matrix: mat200,
+            coarse_cis: None,
+        };
+        let m200 = fit_model_1d(&bundle200, &Model1DConfig::default());
+        assert_eq!(m200.n_bins, 200);
+        assert_eq!(m200.max_dist_bins, 25);
     }
 }

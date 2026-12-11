@@ -166,9 +166,7 @@ pub fn compute_z_1kb(
     let target_lo = 4_000.0f64;
     let target_hi = 2_000_000.0f64;
 
-    let d_lo = ((target_lo / res).ceil() as usize)
-        .max(ignore_diags.max(2))
-        .min(max_d);
+    let d_lo = ((target_lo / res).ceil() as usize).max(ignore_diags.max(2));
     let d_hi = ((target_hi / res).floor() as usize).min(max_d);
     if d_lo > d_hi {
         return 0.0;
@@ -200,15 +198,12 @@ pub fn compute_z_1kb(
     // Anchor lower tail on median of first 3 valid points to resist single-diagonal noise.
     let (s_lo_obs, rho_lo_obs) = {
         let k = pts.len().min(3);
-        let mut s_ref = pts[0].0;
+        let s_ref = pts[0].0;
         let mut scaled: Vec<f64> = pts[..k]
             .iter()
             .map(|&(s, rho)| rho * (s / s_ref).powf(alpha))
             .collect();
         scaled.sort_unstable_by(|a, b| a.total_cmp(b));
-        if k == 0 {
-            s_ref = target_lo;
-        }
         (s_ref, scaled[k / 2])
     };
     let i_lo = if s_lo_obs > target_lo {
@@ -558,34 +553,38 @@ impl GenomePsPool {
         let res = self.resolution.max(1);
         let max_d = self.pooled_den.len() - 1;
         // Re-fit `alpha_psf` on pooled `10–200 kb` curve.
-        let d_lo = ((10_000u64 / res) as usize).clamp(2, max_d);
-        let d_hi = ((200_000u64 / res) as usize).clamp(d_lo + 1, max_d);
-        let mut sx = 0.0;
-        let mut sy = 0.0;
-        let mut sxx = 0.0;
-        let mut sxy = 0.0;
-        let mut cnt = 0usize;
-        for d in d_lo..=d_hi {
-            if self.pooled_obs_norm[d] > 0.0 && self.pooled_den[d] > 0.0 {
-                let x = (d as f64).ln();
-                let y = (self.pooled_obs_norm[d] / self.pooled_den[d]).ln();
-                sx += x;
-                sy += y;
-                sxx += x * x;
-                sxy += x * y;
-                cnt += 1;
+        let alpha_g = if max_d < 3 {
+            1.2
+        } else {
+            let d_lo = ((10_000u64 / res) as usize).clamp(2, max_d - 1);
+            let d_hi = ((200_000u64 / res) as usize).clamp(d_lo + 1, max_d);
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut sxx = 0.0;
+            let mut sxy = 0.0;
+            let mut cnt = 0usize;
+            for d in d_lo..=d_hi {
+                if self.pooled_obs_norm[d] > 0.0 && self.pooled_den[d] > 0.0 {
+                    let x = (d as f64).ln();
+                    let y = (self.pooled_obs_norm[d] / self.pooled_den[d]).ln();
+                    sx += x;
+                    sy += y;
+                    sxx += x * x;
+                    sxy += x * y;
+                    cnt += 1;
+                }
             }
-        }
-        let alpha_g = if cnt >= 4 {
-            let nf = cnt as f64;
-            let denom = nf * sxx - sx * sx;
-            if denom.abs() > 1e-12 {
-                (-((nf * sxy - sx * sy) / denom)).clamp(1.0, 1.5)
+            if cnt >= 4 {
+                let nf = cnt as f64;
+                let denom = nf * sxx - sx * sx;
+                if denom.abs() > 1e-12 {
+                    (-((nf * sxy - sx * sy) / denom)).clamp(1.0, 1.5)
+                } else {
+                    1.2
+                }
             } else {
                 1.2
             }
-        } else {
-            1.2
         };
 
         let anchored_lam = if !self.active_lambdas.is_empty() {

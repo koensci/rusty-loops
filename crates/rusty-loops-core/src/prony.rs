@@ -44,7 +44,7 @@ pub struct DistalPronyOut {
 }
 
 impl PronyExpansion {
-    /// Fit a shared-rate Prony expansion (`n_rates` log-spaced decay rates in `[0.2 / w_max, 6.0 / w_near]`)
+    /// Fit a shared-rate Prony expansion (`n_rates` log-spaced decay rates in `[0.2 / w_max, 8.0 / w_near]`)
     /// to `p0[s]` and `dp1[s]` on `s in (w_near + 1)..=w_max`.
     ///
     /// Uses weighted ridge-stabilized least squares on log-spaced sample distances for
@@ -459,7 +459,7 @@ fn eval_single_mode(
 }
 
 /// Solve two least-squares systems `A x1 ≈ b1`, `A x2 ≈ b2` (`m >= r`) via Householder QR
-/// with rank-revealing tiny-pivot truncation (`1e-12 * max |R_ii|`).
+/// with rank-revealing tiny-pivot truncation (`1e-9 * max |R_ii|`).
 fn solve_qr_two_rhs(
     a: &mut [f64],
     b1: &mut [f64],

@@ -49,7 +49,7 @@ pub struct DeconvolveConfig {
     pub quarantine_sv: bool,
     /// Enable deviance-split polymer halo-consistency 1-bin spike filter (`true`).
     pub filter_spikes: bool,
-    /// Enable adaptive 3-scale Rouse-bridge PSF selection (`{0.35x, 1.0x, 2.2x} * lp_bp`) during OMP refinement (`true`).
+    /// Enable adaptive 3-scale Rouse-bridge PSF selection (`{0.35x, 1.0x, 2.2x} * lp_bp`) during OMP refinement (`false`).
     pub multiscale_psf: bool,
     /// Enable hybrid post-OMP 2D local pedestal (7-of-8 trimmed Donut + residual Lower-Left quadrant, `true`).
     pub hybrid_pedestal: bool,
@@ -157,7 +157,7 @@ struct SeedCandidate {
     r_bins: usize,
 }
 
-/// Post-1D-barrier coarse `25 kb` SV block mask.
+/// Post-1D-barrier coarse `50 kb` SV block mask.
 struct SvMask {
     block_bins: usize,
     flagged: HashSet<(usize, usize)>,
@@ -256,7 +256,7 @@ pub fn deconvolve_chrom_with_insulation(
         .min(model.max_dist_bins);
     let min_d = cfg
         .min_dist_bp
-        .map(|bp| (bp / res.max(1)) as usize)
+        .map(|bp| ((bp / res.max(1)) as usize).max(model.ignore_diags.max(1)))
         .unwrap_or_else(|| {
             let four_kb = 4_000u64.div_ceil(res.max(1)) as usize;
             four_kb.max(model.ignore_diags + 1)
@@ -868,7 +868,7 @@ fn detect_sv_blocks(
 ///
 /// For ~2,400 background `(i, j)` windows across `[min_d ..= max_d]`, computes the exact
 /// two-sample contrast between the PSF-weighted sum `S_in` and its disjoint outer ring `S_ring`
-/// (`r_max < L1 <= r_max + 2`). Any flat local TAD/compartment multiplier `alpha` cancels identically
+/// (`r_max + 2 < L1 <= r_max + 5`). Any flat local TAD/compartment multiplier `alpha` cancels identically
 /// (`E[S_in - (mu_in / mu_ring) * S_ring] = 0`), while true 3D spatial correlation across neighboring
 /// pixels inflates `Var(Z_contrast) = tau_spatial` cleanly!
 fn estimate_psf_spatial_inflation(
@@ -897,9 +897,14 @@ fn estimate_psf_spatial_inflation(
     let mut r_idx = 0usize;
     while r_idx < valid_bins.len() {
         let i = valid_bins[r_idx];
+        let mut prev_d = usize::MAX;
         for di in 0..n_d_target {
             let frac = (di as f64 + 0.5) / (n_d_target as f64);
             let d = min_d + ((d_span as f64) * frac * frac).round() as usize;
+            if d == prev_d {
+                continue;
+            }
+            prev_d = d;
             let j = i + d;
             if d < min_d || d > max_d || j >= mat.n_bins || !mask.valid[j] || model.v[j] <= 0.0 {
                 continue;
@@ -2280,6 +2285,12 @@ fn solve_component_omp(
             if norm_sf(z_deficit) < 0.01 {
                 spikes_rejected += 1;
                 excised_spikes.push((a as u32, b as u32, model.mu_bg_stripe(a, b)));
+                // Remove the rejected spike's tether contribution so subsequent tethers in this component
+                // do not inherit a phantom neighbor halo.
+                active_final[idx].f = 0.0;
+                for (&pid, e) in active_final[idx].pix_idx.iter().zip(active_final[idx].supp.iter()) {
+                    u.tether_mu[pid] = (u.tether_mu[pid] - f_hat * e.unit_mu).max(0.0);
+                }
                 continue;
             }
         }
@@ -2630,7 +2641,8 @@ fn compute_extrusion_fraction(
     //    over identical genomic distance range `[d_lo ..= d_hi]` (canceling anchor visibility `v_a`, `v_b`!),
     //    using 100% of sparse CSR nonzeros via fused lockstep row-outer scans and `poly_rate`.
     let mut s_inward = 0.0f64;
-    let d_lo = ((10_000u64 / res) as usize).clamp(model.ignore_diags + 1, 20);
+    let d_lo_min = model.ignore_diags + 1;
+    let d_lo = ((10_000u64 / res) as usize).clamp(d_lo_min, 20usize.max(d_lo_min));
     let d_hi = ((150_000u64 / res) as usize)
         .min(d_bins.saturating_sub(r_excl + 2))
         .min(max_d)
@@ -3317,5 +3329,50 @@ mod tests {
             r_1_2 < 1.35 && r_1_5 < 1.35,
             "abs_loop_prob resolution drift too large: 1kb={p160_1k:.4}, 2kb={p160_2k:.4}, 5kb={p160_5k:.4}"
         );
+    }
+
+    #[test]
+    fn high_ignore_diags_and_explicit_zero_min_dist_do_not_panic() {
+        // Verify `ignore_diags >= 20` (e.g., 100 bp map or custom Cooler) and explicit `--min-dist 0`
+        // run cleanly without `clamp(min > max)` panics and floor `min_d` at `ignore_diags`.
+        let n = 120usize;
+        let max_d = 80usize;
+        let mut trips = Vec::new();
+        for i in 0..n {
+            for d in 22..=max_d {
+                if i + d < n {
+                    let mut c = 15.0 / ((d as f64) / 20.0).powf(1.1);
+                    if (28..=32).contains(&i) && (78..=82).contains(&(i + d)) {
+                        c += 35.0;
+                    }
+                    trips.push((i as u32, (i + d) as u32, c as f32));
+                }
+            }
+        }
+        let mat = BandMatrix::from_triplets("chrHiIgnore".into(), (n as u64) * 100, 100, n, max_d, &trips);
+        let mask = BinMask {
+            valid: vec![true; n],
+            cooler_weight: None,
+            ignore_diags: 22,
+        };
+        let bundle = ChromBundle {
+            matrix: mat,
+            mask,
+            coarse_cis: None,
+        };
+        let m = fit_model_1d(&bundle, &Model1DConfig::default());
+        let dcfg = DeconvolveConfig {
+            min_dist_bp: Some(0),
+            quarantine_sv: false,
+            ..DeconvolveConfig::default()
+        };
+        let out = deconvolve_chrom(&bundle.matrix, &bundle.mask, &m, &dcfg);
+        for l in &out.loops {
+            let d_bins = ((l.start2 - l.start1) / 100) as usize;
+            assert!(
+                d_bins >= 22,
+                "explicit --min-dist 0 must still respect ignore_diags=22, got d_bins={d_bins}"
+            );
+        }
     }
 }
