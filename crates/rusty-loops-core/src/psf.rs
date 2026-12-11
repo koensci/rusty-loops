@@ -190,8 +190,8 @@ pub fn build_psf_support(
 /// Accurate complementary error function `erfc(x)` for `x >= 0`, preserving full exponent
 /// range down to `~1e-300` without underflow to `0.0` below `1e-16`.
 ///
-/// Uses the classic Cody / Chebyshev-free continued fraction for `x >= 4.0` and
-/// Abramowitz–Stegun 7.1.26 (`|err| < 1.5e-7`) or Halley-refined series for `x < 4.0`.
+/// Uses an exact Taylor series for `x < 2.2`, Lentz's continued fraction for `2.2 <= x <= 26.5`,
+/// and the asymptotic expansion for `x > 26.5`.
 pub fn erfc_pos(x: f64) -> f64 {
     if x <= 0.0 {
         return 1.0;
@@ -265,18 +265,17 @@ pub fn half_chi2_sf(lambda: f64) -> f64 {
 }
 
 /// Local Šidák multiplicity adjustment for `k` correlated snapping positions (`1 - (1 - p)^k`),
-/// cancellation-free for tiny `p` (`<= 1e-10` uses `k * p`).
+/// computed cancellation-free via `-expm1(k * ln1p(-p))` across the full `f64` range.
 #[inline]
 pub fn sidak_adjust(p: f64, k: usize) -> f64 {
     let p = p.clamp(0.0, 1.0);
     if k <= 1 || p <= 0.0 {
         return p;
     }
-    if p < 1e-9 {
-        (p * (k as f64)).min(1.0)
-    } else {
-        (1.0 - (1.0 - p).powi(k as i32)).clamp(0.0, 1.0)
+    if p >= 1.0 {
+        return 1.0;
     }
+    (-((k as f64) * (-p).ln_1p()).exp_m1()).clamp(0.0, 1.0)
 }
 
 /// Deterministic **Lugannani–Rice saddlepoint survival tail** `P(sum c_m Y_m >= s_obs)`
@@ -522,6 +521,29 @@ mod tests {
         let adj = rouse_bridge_raw(50, 150, 51, 150, 1_000, 1.2, &cfg);
         let far = rouse_bridge_raw(50, 150, 55, 155, 1_000, 1.2, &cfg);
         assert!(peak > adj && adj > far && far > 0.0);
+        // Verify normalized `build_psf_support` places exact summit `psi == 1.0` at `(a, b)`.
+        use crate::matrix::{BandMatrix, BinMask, ChromBundle};
+        use crate::model1d::{Model1DConfig, fit_model_1d};
+        let n = 200usize;
+        let mat = BandMatrix::from_triplets("chrP".into(), (n as u64) * 1_000, 1_000, n, 120, &[]);
+        let bundle = ChromBundle {
+            mask: BinMask::from_valid(vec![true; n], 1_000),
+            matrix: mat,
+            coarse_cis: None,
+        };
+        let mut m = fit_model_1d(&bundle, &Model1DConfig::default());
+        m.v = vec![1.0; n];
+        for (d, slot) in m.p0.iter_mut().enumerate().take(121).skip(1) {
+            *slot = 10.0 * (d as f64).powf(-1.2);
+        }
+        let supp = build_psf_support(50, 150, &m, &cfg);
+        let summit_psi = supp
+            .iter()
+            .find(|e| e.i == 50 && e.j == 150)
+            .map(|e| e.psi)
+            .expect("summit must be in PSF support");
+        assert!((summit_psi - 1.0).abs() < 1e-12, "summit psi must be 1.0, got {summit_psi}");
+        assert!(supp.iter().all(|e| e.psi <= 1.0 + 1e-12 && e.psi > 0.0));
     }
 
     #[test]

@@ -327,8 +327,12 @@ pub fn call_chrom_biophysical(
     }
 }
 
-/// Recompute genome-wide Benjamini–Hochberg q-values across all chromosomes using the sum of
-/// per-chromosome `M_eff` hypothesis counts, filtering to `q <= fdr`.
+/// Apply a second-stage genome-wide Benjamini–Hochberg filter across per-chromosome surviving loops
+/// using `M = sum(M_eff)`, filtering to `q <= fdr`.
+///
+/// Note: because streaming keeps only one chromosome's `BandMatrix` in RAM at a time, each chromosome
+/// first filters to `q_chr <= fdr` before pooling; the combined filter is therefore a strictly
+/// conservative intersection of per-chromosome BH and pooled BH (`q_global` is computed on survivors).
 pub fn apply_global_bh_fdr(loops: &mut Vec<BiophysicalLoop>, total_m_eff: usize, fdr: f64) {
     if loops.is_empty() {
         return;
@@ -621,23 +625,25 @@ mod tests {
         let bundle = make_synthetic_bundle();
         let cfg = BiophysicalConfig::default();
 
-        let run_in_pool = |n_threads: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let run_in_pool = |n_threads: usize| -> (Vec<u8>, Vec<u8>, Vec<u8>, usize) {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(n_threads)
                 .build()
                 .unwrap();
             let res = pool.install(|| call_chrom_biophysical(&bundle, &cfg));
+            let n_loops = res.output.loops.len();
             let mut b_loops = Vec::new();
             let mut b_bars = Vec::new();
             let mut b_strs = Vec::new();
             write_loops_bedpe(&mut b_loops, &res.output.loops).unwrap();
             write_barriers_bed(&mut b_bars, std::slice::from_ref(&res)).unwrap();
             write_stripes_bed(&mut b_strs, std::slice::from_ref(&res)).unwrap();
-            (b_loops, b_bars, b_strs)
+            (b_loops, b_bars, b_strs, n_loops)
         };
 
         let out_t1 = run_in_pool(1);
         let out_t4 = run_in_pool(4);
+        assert!(out_t1.3 > 0, "synthetic bundle must call at least one loop for non-vacuous determinism check");
         assert_eq!(out_t1.0, out_t4.0, "BEDPE output differed between -t 1 and -t 4");
         assert_eq!(out_t1.1, out_t4.1, "Barriers BED differed between -t 1 and -t 4");
         assert_eq!(out_t1.2, out_t4.2, "Stripes BED differed between -t 1 and -t 4");

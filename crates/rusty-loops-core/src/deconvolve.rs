@@ -1,12 +1,12 @@
 //! 2D biophysical loop & microcompartment deconvolution:
 //! 1. Post-1D-barrier SV / rearrangement quadrant quarantine (non-TAD step geometries only)
-//! 2. Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + resolution-invariant `M_eff`
+//! 2. Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + `M_eff` hypothesis count (fixed 2 kb grid, decoupled from `lp_bp`)
 //! 3. Independent connected PSF-overlap components solved in parallel via forward-backward
 //!    active-set NB Orthogonal Matching Pursuit (OMP) + `+-1`-bin discrete coordinate snapping
-//! 4. Calibrated leave-one-tether-out conditional LRT (`half_chi2` + Šidák when `sum mu0 >= 15`,
-//!    deterministic Lugannani–Rice NB saddlepoint when `sum mu0 < 15`) + full-`M_eff` BH-FDR
+//! 4. Calibrated leave-one-tether-out conditional LRT (`half_chi2` when `sum mu0 >= 15`,
+//!    deterministic Lugannani–Rice NB saddlepoint when `sum mu0 < 15`, Šidák-adjusted on both) + `M_eff` BH-FDR
 //! 5. Exact deviance-split polymer halo-consistency 1-bin spike filter
-//! 6. Mechanistic attribution into `extrusion_fraction` (`pi_ext`) vs `affinity_occupancy` (`f_aff`)
+//! 6. Heuristic summit-disjoint extrusion-context score (`extrusion_fraction` / `pi_ext`) vs `affinity_occupancy` (`f_aff`)
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,7 +33,7 @@ fn multiscale_lp_bounds(lp_bp: f64) -> (f64, f64) {
 #[derive(Debug, Clone)]
 pub struct DeconvolveConfig {
     pub psf: PolymerPsfConfig,
-    /// Minimum interaction distance in bp (`default = 4 * resolution`, at least `4_000` bp or `ignore_diags * res`).
+    /// Minimum interaction distance in bp (default: `max(ceil(4 kb / res), ignore_diags + 1)` bins).
     pub min_dist_bp: Option<u64>,
     /// Maximum interaction distance in bp (`None` = use `matrix.max_dist_bins * resolution`).
     pub max_dist_bp: Option<u64>,
@@ -119,9 +119,9 @@ pub struct BiophysicalLoop {
     pub affinity_occupancy: f64,
     /// Conditional leave-one-tether-out likelihood-ratio deviance `Lambda_ab`.
     pub lrt: f64,
-    /// Calibrated conditional p-value (`half_chi2 + Šidák` or Lugannani–Rice NB saddlepoint).
+    /// Calibrated conditional p-value (`half_chi2` or Lugannani–Rice NB saddlepoint, Šidák-adjusted on both).
     pub p_value: f64,
-    /// Resolution-invariant `M_eff` Benjamini–Hochberg q-value.
+    /// `M_eff` Benjamini–Hochberg q-value (fixed 2 kb grid up to 2 kb resolution, pixel-level above 2 kb).
     pub q_value: f64,
     /// Fraction of `Lambda_ab` supported by the flanking polymer halo (`Delta_ell_halo / Lambda_ab`).
     pub halo_deviance_frac: f64,
@@ -256,7 +256,7 @@ pub fn deconvolve_chrom_with_insulation(
         .min(model.max_dist_bins);
     let min_d = cfg
         .min_dist_bp
-        .map(|bp| ((bp / res.max(1)) as usize).max(model.ignore_diags.max(1)))
+        .map(|bp| ((bp / res.max(1)) as usize).max(model.ignore_diags + 1))
         .unwrap_or_else(|| {
             let four_kb = 4_000u64.div_ceil(res.max(1)) as usize;
             four_kb.max(model.ignore_diags + 1)
@@ -302,8 +302,11 @@ pub fn deconvolve_chrom_with_insulation(
         [tau_spatial, tau_spatial, tau_spatial]
     };
 
-    // 3. Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + unconditional resolution-invariant `M_eff`.
-    let d_min_cell = ((cfg.psf.lp_bp / (res.max(1) as f64)).round() as usize).max(1);
+    // 3. Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + `M_eff` hypothesis count.
+    //    Decouple `M_eff` cell size (fixed 2 kb physical grid, pixel-level above 2 kb) from the
+    //    user-tunable PSF width `--lp-bp` so changing `lp_bp` never alters BH multiplicity.
+    const M_EFF_CELL_BP: f64 = 2_000.0;
+    let d_min_cell = ((M_EFF_CELL_BP / (res.max(1) as f64)).round() as usize).max(1);
     let omp_sep = ((2.0 * cfg.psf.lp_bp) / (res.max(1) as f64)).round().max(2.0) as usize;
     let (seeds, m_eff) = scan_psf_candidates(
         mat,
@@ -1406,7 +1409,7 @@ fn solve_component_omp(
     seeds: &[SeedCandidate],
     min_d: usize,
     max_d: usize,
-    d_min_cell: usize,
+    omp_sep: usize,
     tau_scales: [TauProfile; 3],
     cfg: &DeconvolveConfig,
 ) -> CompOmpOutput {
@@ -1443,7 +1446,7 @@ fn solve_component_omp(
             }
             if active
                 .iter()
-                .any(|t| t.a.abs_diff(cand.a) < d_min_cell && t.b.abs_diff(cand.b) < d_min_cell)
+                .any(|t| t.a.abs_diff(cand.a) < omp_sep && t.b.abs_diff(cand.b) < omp_sep)
             {
                 used[si] = true;
                 continue;
@@ -1591,8 +1594,8 @@ fn solve_component_omp(
                 }
                 if active.iter().enumerate().any(|(k, other)| {
                     k != t_idx
-                        && other.a.abs_diff(na) < d_min_cell
-                        && other.b.abs_diff(nb) < d_min_cell
+                        && other.a.abs_diff(na) < omp_sep
+                        && other.b.abs_diff(nb) < omp_sep
                 }) {
                     continue;
                 }
@@ -1815,7 +1818,11 @@ fn solve_component_omp(
                     .max(halo_mu_full * (1.0 + avg_phi * (halo_mu_full / t.supp.len().max(2) as f64)));
                 let z_deficit = (halo_mu_full - halo_obs) / halo_var_exp.max(1e-12).sqrt();
                 let p_zero_nb = if halo_obs <= 0.5 {
-                    (-(halo_mu_full / (1.0 + avg_phi * halo_mu_full))).exp()
+                    if avg_phi > 1e-12 {
+                        (-((1.0 / avg_phi) * (avg_phi * halo_mu_full).ln_1p())).exp()
+                    } else {
+                        (-halo_mu_full).exp()
+                    }
                 } else {
                     1.0
                 };
@@ -2175,13 +2182,16 @@ fn solve_component_omp(
             }
         }
 
-        // Set `f[idx] = 0` and profile-refit overlapping neighbors `nb_ids`.
+        // Snapshot `u.tether_mu` on `eval_pids` before setting `f[idx] = 0` and profile-refitting
+        // overlapping neighbors `nb_ids` to the same convergence tolerance as H1 (zero float drift).
+        let saved_tether_mu: Vec<f64> = eval_pids.iter().map(|&pid| u.tether_mu[pid]).collect();
+        let saved_nb_f: Vec<f64> = nb_ids.iter().map(|&k| active_final[k].f).collect();
         for (&pid, e) in active_final[idx].pix_idx.iter().zip(active_final[idx].supp.iter()) {
             u.tether_mu[pid] = (u.tether_mu[pid] - f_hat * e.unit_mu).max(0.0);
         }
-        let saved_nb_f: Vec<f64> = nb_ids.iter().map(|&k| active_final[k].f).collect();
         if !nb_ids.is_empty() {
-            for _ in 0..4 {
+            for _ in 0..8 {
+                let mut max_delta = 0.0f64;
                 for &k in &nb_ids {
                     let old_f = active_final[k].f;
                     let mut g = 0.0;
@@ -2203,7 +2213,11 @@ fn solve_component_omp(
                         for (&pid, e) in active_final[k].pix_idx.iter().zip(active_final[k].supp.iter()) {
                             u.tether_mu[pid] = (u.tether_mu[pid] + df * e.unit_mu).max(0.0);
                         }
+                        max_delta = max_delta.max(df.abs());
                     }
+                }
+                if max_delta < 1e-6 {
+                    break;
                 }
             }
         }
@@ -2245,18 +2259,12 @@ fn solve_component_omp(
             }
         }
 
-        // Restore `u.tether_mu` and neighbor `f` cleanly.
+        // Restore `u.tether_mu` and neighbor `f` bit-identically from the pre-null snapshot.
         for (&k, &old_f) in nb_ids.iter().zip(saved_nb_f.iter()) {
-            let df = old_f - active_final[k].f;
-            if df.abs() > 0.0 {
-                active_final[k].f = old_f;
-                for (&pid, e) in active_final[k].pix_idx.iter().zip(active_final[k].supp.iter()) {
-                    u.tether_mu[pid] = (u.tether_mu[pid] + df * e.unit_mu).max(0.0);
-                }
-            }
+            active_final[k].f = old_f;
         }
-        for (&pid, e) in active_final[idx].pix_idx.iter().zip(active_final[idx].supp.iter()) {
-            u.tether_mu[pid] += f_hat * e.unit_mu;
+        for (&pid, &old_mu) in eval_pids.iter().zip(saved_tether_mu.iter()) {
+            u.tether_mu[pid] = old_mu;
         }
 
         let lrt = (2.0 * (ll_full_total - ll_null_total)).max(0.0);
@@ -2440,8 +2448,8 @@ fn fit_single_tether_gain(
     (f, ll_gain)
 }
 
-/// Compute strictly-negative, two-sided EB-shrunk diagonal insulation valley depth per edge `k`
-/// from a `DiamondInsulation` profile and tether-subtracted observed diamond counts `obs_res`.
+/// Compute strictly-negative, two-sided fixed-prior ridge-shrunk diagonal insulation valley depth
+/// per edge `k` from a `DiamondInsulation` profile and tether-subtracted diamond counts `obs_res`.
 fn compute_valley_eb_from_obs(ins: &DiamondInsulation, obs_res: &[f64]) -> Vec<f64> {
     let n_edges = obs_res.len();
     let mut log2_res = vec![f64::NAN; n_edges];
@@ -2494,12 +2502,12 @@ fn compute_valley_eb_from_obs(ins: &DiamondInsulation, obs_res: &[f64]) -> Vec<f
 
 type NeighborPsfMap = HashMap<(u32, u32), f64>;
 
-/// Compute scale-free, summit-disjoint extrusion-context score `pi_ext in [0, 1]`
-/// for focal loop `(a, b)` combining four independent non-summit signatures of loop extrusion:
+/// Compute a heuristic, summit-disjoint extrusion-context score `pi_ext in [0, 1]`
+/// for focal loop `(a, b)` combining four non-summit signatures via fixed-prior ridge shrinkage:
 /// 1. 1D convergent barrier, L1 directional stripe collision, and deduplicated geometric-mean
 ///    anchor barrier/insulation-valley strength (`max(p_tau_tot, p_ins_valley)` per anchor).
-/// 2. Signed empirical-Bayes shrunk 2D TAD-corner quadrant insulation step (`O/E(LL)` vs `UL`/`LR`).
-/// 3. Signed empirical-Bayes shrunk anchor-matched inward-vs-outward extrusion arm asymmetry.
+/// 2. Fixed-prior shrunk 2D TAD-corner quadrant insulation step (`O/E(LL)` vs `UL`/`LR`).
+/// 3. Fixed-prior shrunk anchor-matched inward-vs-outward extrusion arm asymmetry.
 /// 4. Summit-disjoint near-field (`1 <= L1 <= r_nf`) `poly_rate`-normalized, neighbor-subtracted
 ///    inward-vs-outward corner asymmetry (active even on short `< 20 kb` loops).
 #[allow(clippy::too_many_arguments)]
@@ -3370,8 +3378,170 @@ mod tests {
         for l in &out.loops {
             let d_bins = ((l.start2 - l.start1) / 100) as usize;
             assert!(
-                d_bins >= 22,
-                "explicit --min-dist 0 must still respect ignore_diags=22, got d_bins={d_bins}"
+                d_bins >= 23,
+                "explicit --min-dist 0 must still respect ignore_diags+1=23, got d_bins={d_bins}"
+            );
+        }
+    }
+
+    #[test]
+    fn correlated_nb_null_controls_fdr_at_1kb_and_5kb() {
+        // Empirical null-calibration test (T1): simulate zero-loop NB contact maps at 1 kb and 5 kb
+        // under (a) independent NB noise (`phi = 0.20`), (b) spatially correlated NB noise
+        // (`3x3` smoothed latent log-rate field with `sigma = 0.22`), and (c) correlated NB noise
+        // plus an unmodeled flat `1.4x` 2D sub-TAD square (`40x40` bins). Verify `q <= 0.05` calls
+        // stay controlled (`<= 1` FP per null chromosome across thousands of `M_eff` cells).
+        use crate::matrix::ChromBundle;
+        use crate::model1d::{Model1DConfig, fit_model_1d};
+
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u = || -> f64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+        };
+        let next_norm = |next_u: &mut dyn FnMut() -> f64| -> f64 {
+            let u1 = next_u().max(1e-15);
+            let u2 = next_u();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        // Marsaglia-Tsang Gamma(shape, 1) for NB = Poisson(Gamma(1/phi, phi * mu)).
+        let sample_nb = |mu: f64, phi: f64, next_u: &mut dyn FnMut() -> f64| -> u32 {
+            if mu <= 0.0 {
+                return 0;
+            }
+            let lam = if phi > 1e-9 {
+                let shape = 1.0 / phi; // here phi=0.20 -> shape=5.0 >= 1.0
+                let d = shape - 1.0 / 3.0;
+                let c = 1.0 / (9.0 * d).sqrt();
+                let g = loop {
+                    let x = next_norm(next_u);
+                    let v = (1.0 + c * x).powi(3);
+                    if v <= 0.0 {
+                        continue;
+                    }
+                    let u = next_u();
+                    if u < 1.0 - 0.0331 * x.powi(4) || u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) {
+                        break d * v;
+                    }
+                };
+                (g * phi * mu).max(0.0)
+            } else {
+                mu
+            };
+            if lam > 40.0 {
+                (lam + lam.sqrt() * next_norm(next_u)).round().max(0.0) as u32
+            } else {
+                let l = (-lam).exp();
+                let mut k = 0u32;
+                let mut p = 1.0f64;
+                loop {
+                    k += 1;
+                    p *= next_u().max(1e-15);
+                    if p <= l {
+                        return k - 1;
+                    }
+                }
+            }
+        };
+
+        for &(res, label, corr_sigma, corr_rad, add_patch) in &[
+            (1_000u64, "1kb_indep_nb", 0.0f64, 1isize, false),
+            (1_000u64, "1kb_corr3x3_nb", 0.22f64, 1isize, false),
+            (1_000u64, "1kb_corr5x5_strong", 0.35f64, 2isize, false),
+            (1_000u64, "1kb_corr3x3_patch", 0.22f64, 1isize, true),
+            (5_000u64, "5kb_corr3x3_nb", 0.22f64, 1isize, false),
+        ] {
+            let n = 260usize;
+            let max_d = 100usize;
+            let phi = 0.20;
+            // Build raw iid standard normal grid for spatial smoothing when `corr_sigma > 0`.
+            let mut z_raw = vec![0.0f64; n * (max_d + 1)];
+            if corr_sigma > 0.0 {
+                for slot in &mut z_raw {
+                    *slot = next_norm(&mut next_u);
+                }
+            }
+            let get_z = |i: usize, j: usize| -> f64 {
+                if j <= i || j - i > max_d || j >= n {
+                    0.0
+                } else {
+                    z_raw[i * (max_d + 1) + (j - i)]
+                }
+            };
+            let mut trips = Vec::new();
+            for i in 0..n {
+                for d in 1..=max_d {
+                    let j = i + d;
+                    if j >= n {
+                        break;
+                    }
+                    let base = if res == 1_000 { 18.0 } else { 28.0 }
+                        * ((d as f64) / 10.0).powf(-1.08);
+                    let patch = if add_patch && (90..130).contains(&i) && (90..130).contains(&j) {
+                        1.4
+                    } else {
+                        1.0
+                    };
+                    let corr_mult = if corr_sigma > 0.0 {
+                        // 3x3 equal-weight box average of iid N(0,1) has variance 1/9 -> multiply by 3*corr_sigma.
+                        let mut s = 0.0f64;
+                        let mut cnt = 0.0f64;
+                        for di in -corr_rad..=corr_rad {
+                            for dj in -corr_rad..=corr_rad {
+                                let ni = i as isize + di;
+                                let nj = j as isize + dj;
+                                if ni >= 0 && nj > ni && (nj as usize) < n && ((nj - ni) as usize) <= max_d {
+                                    s += get_z(ni as usize, nj as usize);
+                                    cnt += 1.0;
+                                }
+                            }
+                        }
+                        let z_sm = if cnt > 0.0 { s / cnt.sqrt() } else { 0.0 };
+                        // Mean-1 log-normal factor: `exp(sigma * z - 0.5 * sigma^2)`.
+                        (corr_sigma * z_sm - 0.5 * corr_sigma * corr_sigma).exp()
+                    } else {
+                        1.0
+                    };
+                    let y = sample_nb(base * patch * corr_mult, phi, &mut next_u);
+                    if y > 0 {
+                        trips.push((i as u32, j as u32, y as f32));
+                    }
+                }
+            }
+            let mat = BandMatrix::from_triplets(
+                label.into(),
+                (n as u64) * res,
+                res,
+                n,
+                max_d,
+                &trips,
+            );
+            let mask = BinMask::from_valid(vec![true; n], res);
+            let bundle = ChromBundle {
+                matrix: mat,
+                mask,
+                coarse_cis: None,
+            };
+            let m = fit_model_1d(&bundle, &Model1DConfig::default());
+            let dcfg = DeconvolveConfig {
+                quarantine_sv: false,
+                ..DeconvolveConfig::default()
+            };
+            let out = deconvolve_chrom(&bundle.matrix, &bundle.mask, &m, &dcfg);
+            let fpr = (out.loops.len() as f64) / (out.m_eff.max(1) as f64);
+            eprintln!(
+                "[null-cal] {label}: m_eff={}, n_seeds={}, fp_q05={}, emp_fpr={fpr:.5}",
+                out.m_eff,
+                out.n_candidates,
+                out.loops.len()
+            );
+            assert!(
+                out.loops.len() <= 2 && fpr <= 0.002,
+                "Null calibration failed on {label}: {} FPs across m_eff={} (FPR={fpr:.5})",
+                out.loops.len(),
+                out.m_eff
             );
         }
     }

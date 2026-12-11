@@ -243,14 +243,6 @@ impl Model1D {
         self.phi[d.min(self.max_dist_bins)]
     }
 
-    /// Raw dimensionless `(x_bb, x_sb)` 1D extrusion-corner basis features for loop `(a, b)`
-    /// using symmetric `±10 kb` barrier windows and `±5 kb` L1 directional stripe windows.
-    #[inline]
-    pub fn extrusion_corner_features(&self, a: usize, b: usize) -> (f64, f64) {
-        let (x_bb, x_sb, _, _, _, _, _, _) = self.extrusion_corner_features_full(a, b);
-        (x_bb, x_sb)
-    }
-
     /// Extended 1D extrusion-corner basis features `(x_bb, x_sb, p_a_tot, p_b_tot, la_lo, la_hi, rb_lo, rb_hi)`
     /// returning per-anchor total barrier probabilities and their exact disjoint edge ranges so
     /// downstream callers can deduplicate continuous diagonal insulation valleys against L1 `tau`.
