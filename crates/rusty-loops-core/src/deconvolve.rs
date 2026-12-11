@@ -13,9 +13,10 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use tracing::debug;
 
+use crate::dd::Dd;
 use crate::hub_network::ChromHubCache;
 use crate::matrix::{BandMatrix, BinMask};
-use crate::model1d::{Model1D, nb_loglik_kernel};
+use crate::model1d::{DiamondInsulation, Model1D, compute_diamond_insulation, nb_loglik_kernel};
 use crate::psf::{
     PolymerPsfConfig, PsfEntry, benjamini_hochberg_meff, build_psf_support, half_chi2_sf,
     nb_weighted_sum_saddlepoint_sf, norm_sf, psf_taper_radius_bins, sidak_adjust,
@@ -180,12 +181,71 @@ impl SvMask {
     }
 }
 
+/// Distance-stratified Genomic-Control spatial-correlation variance inflation profile `tau(s_bp) >= 1.0`.
+/// Because latent spatial correlation `tau(mu) = 1 + K_corr * phi*mu / (1 + phi*mu)` is naturally
+/// larger at short high-depth distances (`< 50 kb`) and approaches `1.0` at distal distances,
+/// interpolating smoothly across 4 physical distance strata prevents short-range inflation from
+/// over-penalizing `150–500 kb` loops while keeping `< 50 kb` false positives strictly controlled.
+#[derive(Debug, Clone, Copy)]
+struct TauProfile {
+    global: f64,
+    strata: [f64; 4],
+}
+
+impl TauProfile {
+    const LOG_KNOTS: [f64; 4] = [
+        10.126_631_103_850_338, // ln(25_000 bp)
+        11.407_564_949_312_402, // ln(90_000 bp)
+        12.429_216_196_844_383, // ln(250_000 bp)
+        13.384_727_641_871_82,  // ln(650_000 bp)
+    ];
+
+    #[inline]
+    fn uniform(v: f64) -> Self {
+        let c = v.max(1.0);
+        Self {
+            global: c,
+            strata: [c; 4],
+        }
+    }
+
+    #[inline]
+    fn at_bp(self, s_bp: f64) -> f64 {
+        let ls = s_bp.max(1.0).ln();
+        if ls <= Self::LOG_KNOTS[0] {
+            return self.strata[0];
+        }
+        if ls >= Self::LOG_KNOTS[3] {
+            return self.strata[3];
+        }
+        for k in 0..3 {
+            if ls <= Self::LOG_KNOTS[k + 1] {
+                let t = (ls - Self::LOG_KNOTS[k]) / (Self::LOG_KNOTS[k + 1] - Self::LOG_KNOTS[k]);
+                return (self.strata[k] * (1.0 - t) + self.strata[k + 1] * t).max(1.0);
+            }
+        }
+        self.strata[3]
+    }
+}
+
 /// Run the complete 2D biophysical deconvolution pipeline on a chromosome given its fitted `Model1D`.
 pub fn deconvolve_chrom(
     mat: &BandMatrix,
     mask: &BinMask,
     model: &Model1D,
     cfg: &DeconvolveConfig,
+) -> DeconvolveOutput {
+    deconvolve_chrom_with_insulation(mat, mask, model, cfg, None)
+}
+
+/// Run the 2D biophysical deconvolution pipeline reusing a precomputed `DiamondInsulation` profile
+/// when available (so `caller.rs` computes the sliding diamond only once per chromosome).
+pub fn deconvolve_chrom_with_insulation(
+    mat: &BandMatrix,
+    mask: &BinMask,
+    model: &Model1D,
+    cfg: &DeconvolveConfig,
+    ins_pre: Option<&DiamondInsulation>,
 ) -> DeconvolveOutput {
     let n = mat.n_bins;
     let res = mat.resolution;
@@ -274,7 +334,11 @@ pub fn deconvolve_chrom(
     debug!(
         chrom = %mat.chrom,
         m_eff,
-        tau_spatial,
+        tau_spatial = tau_spatial.global,
+        tau_s0 = tau_spatial.strata[0],
+        tau_s1 = tau_spatial.strata[1],
+        tau_s2 = tau_spatial.strata[2],
+        tau_s3 = tau_spatial.strata[3],
         n_seeds = n_candidates,
         n_components = components.len(),
         n_sv = sv_candidates.len(),
@@ -392,6 +456,79 @@ pub fn deconvolve_chrom(
         })
         .collect();
 
+    // Compute tether-subtracted, strictly-negative two-sided EB-shrunk diagonal insulation valley
+    // depth `valley_eb[k]` for every edge `k`, so `pi_ext` detects moderate CTCF TAD walls below
+    // Model1D's L1 `tau` threshold without any positive-dome sign leak from bright `< 50 kb` E-P loops!
+    let n_edges = mat.n_bins.saturating_sub(1);
+    let ins_valid = ins_pre.filter(|ins| {
+        ins.w_bins >= 1
+            && ins.obs_d.len() == n_edges
+            && ins.exp_d.len() == n_edges
+            && ins.area_d.len() == n_edges
+    });
+    let ins_owned = if !surviving.is_empty() && ins_valid.is_none() {
+        compute_diamond_insulation(mat, mask, model)
+    } else {
+        None
+    };
+    let ins_ref = ins_valid.or(ins_owned.as_ref());
+    let valley_eb: Option<Vec<f64>> = if surviving.is_empty() {
+        None
+    } else {
+        ins_ref.map(|ins| {
+            let mut tether_diff = vec![Dd::ZERO; mat.n_bins + 1];
+            for (idx, (call, _)) in surviving.iter().enumerate() {
+                if call.pre_pedestal_f <= 0.0 {
+                    continue;
+                }
+                let add_pix = |ei: usize, ej: usize, tmu: f64, td: &mut [Dd]| {
+                    if ej <= ei || !mask.valid[ei] || !mask.valid[ej] {
+                        return;
+                    }
+                    let d = ej - ei;
+                    if d < ins.ignore_d || d > ins.max_span {
+                        return;
+                    }
+                    let k_lo = ei.max(ej.saturating_sub(ins.w_bins));
+                    let k_hi = (ej - 1).min(ei + ins.w_bins - 1);
+                    if k_lo <= k_hi {
+                        td[k_lo] = td[k_lo].add_f64(tmu);
+                        td[k_hi + 1] = td[k_hi + 1].sub_f64(tmu);
+                    }
+                };
+                if let Some(ref mp) = surv_supps[idx] {
+                    // Deterministic pixel order via sorted keys so `-t 1 == -t 8` bit-determinism holds!
+                    let mut keys: Vec<(u32, u32)> = mp.keys().copied().collect();
+                    keys.sort_unstable();
+                    for (ei, ej) in keys {
+                        if let Some(&tmu) = mp.get(&(ei, ej)) {
+                            add_pix(ei as usize, ej as usize, tmu, &mut tether_diff);
+                        }
+                    }
+                } else {
+                    let mut psf_t = cfg.psf;
+                    psf_t.lp_bp = call.lp_bp;
+                    let supp = build_psf_support(call.bin1 as usize, call.bin2 as usize, model, &psf_t);
+                    for e in supp {
+                        add_pix(
+                            e.i as usize,
+                            e.j as usize,
+                            call.pre_pedestal_f * e.unit_mu,
+                            &mut tether_diff,
+                        );
+                    }
+                }
+            }
+            let mut obs_res = vec![0.0f64; n_edges];
+            let mut run_t = Dd::ZERO;
+            for k in 0..n_edges {
+                run_t = run_t.add_dd(tether_diff[k]);
+                obs_res[k] = (ins.obs_d[k] - run_t.to_f64()).max(0.0);
+            }
+            compute_valley_eb_from_obs(ins, &obs_res)
+        })
+    };
+
     let mut loops: Vec<BiophysicalLoop> = (0..surviving.len())
         .into_par_iter()
         .map(|idx| {
@@ -429,6 +566,7 @@ pub fn deconvolve_chrom(
                 max_d,
                 &cfg.psf,
                 Some((&surv_supps, &nb_ids)),
+                valley_eb.as_deref(),
             );
             let f_ext = pi_ext * call.rel_occupancy;
             let f_aff = ((1.0 - pi_ext) * call.rel_occupancy).max(0.0);
@@ -741,12 +879,12 @@ fn estimate_psf_spatial_inflation(
     min_d: usize,
     max_d: usize,
     cfg: &DeconvolveConfig,
-) -> f64 {
+) -> TauProfile {
     let valid_bins: Vec<usize> = (0..mat.n_bins)
         .filter(|&i| mask.valid[i] && model.v[i] > 0.0)
         .collect();
     if valid_bins.len() < 32 || max_d <= min_d {
-        return 1.0;
+        return TauProfile::uniform(1.0);
     }
 
     let n_rows_target = 160usize.min(valid_bins.len());
@@ -755,6 +893,7 @@ fn estimate_psf_spatial_inflation(
     let d_span = max_d - min_d;
 
     let mut abs_z: Vec<f64> = Vec::with_capacity(n_rows_target * n_d_target);
+    let mut strata_z: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut r_idx = 0usize;
     while r_idx < valid_bins.len() {
         let i = valid_bins[r_idx];
@@ -861,19 +1000,58 @@ fn estimate_psf_spatial_inflation(
             let var_tot = var_in + ratio * ratio * var_ring;
             if var_tot > 1e-12 {
                 let z_c = (s_in - ratio * s_ring) / var_tot.sqrt();
-                abs_z.push(z_c.abs());
+                let az = z_c.abs();
+                abs_z.push(az);
+                let st_idx = if s_bp < 50_000.0 {
+                    0
+                } else if s_bp < 150_000.0 {
+                    1
+                } else if s_bp < 400_000.0 {
+                    2
+                } else {
+                    3
+                };
+                strata_z[st_idx].push(az);
             }
         }
         r_idx += row_step;
     }
 
     if abs_z.len() < 40 {
-        return 1.0;
+        return TauProfile::uniform(1.0);
     }
-    abs_z.sort_unstable_by(|a, b| a.total_cmp(b));
-    let med = abs_z[abs_z.len() / 2];
-    let sigma = (med / 0.674_489_75).clamp(1.0, 3.0);
-    sigma * sigma
+    let tau_from_vec = |v: &mut Vec<f64>| -> f64 {
+        v.sort_unstable_by(|a, b| a.total_cmp(b));
+        let med = v[v.len() / 2];
+        let sigma = (med / 0.674_489_75).clamp(1.0, 3.0);
+        sigma * sigma
+    };
+    let global = tau_from_vec(&mut abs_z);
+    let mut raw_strata = [None; 4];
+    for (k, v) in strata_z.iter_mut().enumerate() {
+        if v.len() >= 40 {
+            raw_strata[k] = Some(tau_from_vec(v));
+        }
+    }
+    // Fill any sparse/empty stratum from its nearest populated neighbor (forward then backward),
+    // falling back to `global` if fewer than 40 samples exist in every individual stratum.
+    for k in 1..4 {
+        if raw_strata[k].is_none() {
+            raw_strata[k] = raw_strata[k - 1];
+        }
+    }
+    for k in (0..3).rev() {
+        if raw_strata[k].is_none() {
+            raw_strata[k] = raw_strata[k + 1];
+        }
+    }
+    let strata = [
+        raw_strata[0].unwrap_or(global),
+        raw_strata[1].unwrap_or(global),
+        raw_strata[2].unwrap_or(global),
+        raw_strata[3].unwrap_or(global),
+    ];
+    TauProfile { global, strata }
 }
 
 /// Slab-parallel Rouse-bridge matched-filter scan (`Z_PSF`) + exact count of non-empty
@@ -888,10 +1066,9 @@ fn scan_psf_candidates(
     max_d: usize,
     d_min_cell: usize,
     omp_sep: usize,
-    tau_spatial: f64,
+    tau_spatial: TauProfile,
     cfg: &DeconvolveConfig,
 ) -> (Vec<SeedCandidate>, usize) {
-    let inv_sqrt_tau = 1.0 / tau_spatial.max(1.0).sqrt();
     let n = mat.n_bins;
     let res = mat.resolution;
     let n_cell_rows = n.div_ceil(d_min_cell);
@@ -1002,9 +1179,9 @@ fn scan_psf_candidates(
                     if info <= 1e-18 {
                         continue;
                     }
-                    let z_psf = (score / info.sqrt()) * inv_sqrt_tau;
+                    let s_bp = (d as f64) * (res as f64);
+                    let z_psf = (score / info.sqrt()) / tau_spatial.at_bp(s_bp).sqrt();
                     if z_psf >= cfg.z_init {
-                        let s_bp = (d as f64) * (res as f64);
                         let r_bins = psf_taper_radius_bins(s_bp, res, &cfg.psf);
                         local_seeds.push(SeedCandidate {
                             a: i,
@@ -1225,11 +1402,10 @@ fn solve_component_omp(
     min_d: usize,
     max_d: usize,
     d_min_cell: usize,
-    tau_scales: [f64; 3],
+    tau_scales: [TauProfile; 3],
     cfg: &DeconvolveConfig,
 ) -> CompOmpOutput {
     let tau_spatial = tau_scales[1];
-    let inv_sqrt_tau = 1.0 / tau_spatial.max(1.0).sqrt();
     // Sort seeds by descending `z_psf` for greedy OMP proposal.
     let mut ordered = seeds.to_vec();
     ordered.sort_unstable_by(|x, y| {
@@ -1295,8 +1471,10 @@ fn solve_component_omp(
                     score += ((y - mu_cur) / mu_cur) * w * e.unit_mu;
                     info += (w / mu_cur) * e.unit_mu * e.unit_mu;
                 }
+                let s_bp_cand = ((cand.b - cand.a) as f64) * (mat.resolution as f64);
+                let inv_sqrt_tau_c = 1.0 / tau_spatial.at_bp(s_bp_cand).sqrt();
                 cand_z[si] = if info > 1e-18 {
-                    (score / info.sqrt()) * inv_sqrt_tau
+                    (score / info.sqrt()) * inv_sqrt_tau_c
                 } else {
                     0.0
                 };
@@ -1500,7 +1678,8 @@ fn solve_component_omp(
                     &u.phi,
                     &u.tether_mu,
                 );
-                let req = base_ll + tau_scales[s_idx].max(tau_spatial).max(1.0);
+                let s_bp_s = ((sb - sa) as f64) * (mat.resolution as f64);
+                let req = base_ll + tau_scales[s_idx].at_bp(s_bp_s).max(tau_spatial.at_bp(s_bp_s)).max(1.0);
                 if ll_s > req && ll_s > scale_best_ll && f_s > 0.0 {
                     scale_best_ll = ll_s;
                     scale_best_f = f_s;
@@ -2105,8 +2284,9 @@ fn solve_component_omp(
             }
         }
 
-        // Per-scale spatial-correlation Genomic-Control calibrated LRT (`lrt / tau_scale`).
-        let tau_t = tau_scales[active_final[idx].scale_idx].max(1.0);
+        // Per-scale, distance-stratified spatial-correlation Genomic-Control calibrated LRT (`lrt / tau(s_bp)`).
+        let s_bp_t = ((b - a) as f64) * (mat.resolution as f64);
+        let tau_t = tau_scales[active_final[idx].scale_idx].at_bp(s_bp_t).max(1.0);
         let lrt_cal = lrt / tau_t;
         let p_raw = if support_mu_null >= 15.0 {
             half_chi2_sf(lrt_cal)
@@ -2249,15 +2429,68 @@ fn fit_single_tether_gain(
     (f, ll_gain)
 }
 
+/// Compute strictly-negative, two-sided EB-shrunk diagonal insulation valley depth per edge `k`
+/// from a `DiamondInsulation` profile and tether-subtracted observed diamond counts `obs_res`.
+fn compute_valley_eb_from_obs(ins: &DiamondInsulation, obs_res: &[f64]) -> Vec<f64> {
+    let n_edges = obs_res.len();
+    let mut log2_res = vec![f64::NAN; n_edges];
+    for k in ins.w_bins..n_edges.saturating_sub(ins.w_bins) {
+        if ins.area_d[k] * 2 >= ins.max_area && ins.exp_d[k] >= 5.0 {
+            let oe = (obs_res[k] + 1.0) / (ins.exp_d[k] + 1.0);
+            log2_res[k] = oe.ln() / std::f64::consts::LN_2;
+        }
+    }
+
+    let inv_ln2_sq = 1.0 / (std::f64::consts::LN_2 * std::f64::consts::LN_2);
+    let r_flank = ins.w_bins;
+    let mut out_v = vec![0.0f64; n_edges];
+    for k in ins.w_bins..n_edges.saturating_sub(ins.w_bins) {
+        let sk = log2_res[k];
+        if !sk.is_finite() || sk >= 0.0 {
+            continue;
+        }
+        let mut max_left = sk;
+        for l in (k.saturating_sub(r_flank)..k).rev() {
+            let v = log2_res[l];
+            if !v.is_finite() || v < sk {
+                break;
+            }
+            if v > max_left {
+                max_left = v;
+            }
+        }
+        let mut max_right = sk;
+        let r_hi = (k + r_flank).min(n_edges - 1);
+        for &v in &log2_res[(k + 1)..=r_hi] {
+            if !v.is_finite() || v < sk {
+                break;
+            }
+            if v > max_right {
+                max_right = v;
+            }
+        }
+        let left_rise = (max_left - sk).max(0.0);
+        let right_rise = (max_right - sk).max(0.0);
+        let d_raw = (-sk).min(left_rise.min(right_rise));
+        if d_raw > 0.0 {
+            let var_k =
+                (1.0 / (obs_res[k] + 1.0) + 1.0 / (ins.exp_d[k] + 1.0)) * inv_ln2_sq + 0.02;
+            out_v[k] = d_raw * (0.25 / (0.25 + var_k));
+        }
+    }
+    out_v
+}
+
+type NeighborPsfMap = HashMap<(u32, u32), f64>;
+
 /// Compute scale-free, summit-disjoint extrusion-context score `pi_ext in [0, 1]`
 /// for focal loop `(a, b)` combining four independent non-summit signatures of loop extrusion:
-/// 1. 1D convergent barrier, L1 directional stripe collision, and geometric-mean total barrier.
+/// 1. 1D convergent barrier, L1 directional stripe collision, and deduplicated geometric-mean
+///    anchor barrier/insulation-valley strength (`max(p_tau_tot, p_ins_valley)` per anchor).
 /// 2. Signed empirical-Bayes shrunk 2D TAD-corner quadrant insulation step (`O/E(LL)` vs `UL`/`LR`).
 /// 3. Signed empirical-Bayes shrunk anchor-matched inward-vs-outward extrusion arm asymmetry.
 /// 4. Summit-disjoint near-field (`1 <= L1 <= r_nf`) `poly_rate`-normalized, neighbor-subtracted
 ///    inward-vs-outward corner asymmetry (active even on short `< 20 kb` loops).
-type NeighborPsfMap = HashMap<(u32, u32), f64>;
-
 #[allow(clippy::too_many_arguments)]
 fn compute_extrusion_fraction(
     mat: &BandMatrix,
@@ -2268,6 +2501,7 @@ fn compute_extrusion_fraction(
     max_d: usize,
     psf_cfg: &PolymerPsfConfig,
     nb_maps: Option<(&[Option<NeighborPsfMap>], &[usize])>,
+    valley_eb: Option<&[f64]>,
 ) -> f64 {
     if b <= a || b >= mat.n_bins {
         return 0.0;
@@ -2276,9 +2510,36 @@ fn compute_extrusion_fraction(
     let d_bins = b - a;
     let s_bp = (d_bins as f64) * (res as f64);
 
-    // 1. 1D convergent barrier + L1 directional stripe collision + geometric-mean total barrier.
-    let (x_bb, x_sb, x_bar_tot) = model.extrusion_corner_features_full(a, b);
-    let e_1d = 2.0 * x_bb + 2.5 * x_sb + 0.9 * x_bar_tot;
+    // 1. 1D convergent barrier + L1 directional stripe collision + deduplicated geometric-mean
+    //    anchor barrier/insulation-valley strength (`max(p_tau_tot, p_ins_valley)` per anchor).
+    let (x_bb, x_sb, p_a_tot, p_b_tot, la_lo, la_hi, rb_lo, rb_hi) =
+        model.extrusion_corner_features_full(a, b);
+    let (p_a_eff, p_b_eff) = if let Some(val) = valley_eb {
+        let n_v = val.len();
+        let d_a = if la_lo < la_hi.min(n_v) {
+            val[la_lo..la_hi.min(n_v)]
+                .iter()
+                .copied()
+                .fold(0.0f64, f64::max)
+        } else {
+            0.0
+        };
+        let d_b = if rb_lo < rb_hi.min(n_v) {
+            val[rb_lo..rb_hi.min(n_v)]
+                .iter()
+                .copied()
+                .fold(0.0f64, f64::max)
+        } else {
+            0.0
+        };
+        let p_ins_a = 1.0 - (-1.5 * d_a).exp();
+        let p_ins_b = 1.0 - (-1.5 * d_b).exp();
+        (p_a_tot.max(p_ins_a), p_b_tot.max(p_ins_b))
+    } else {
+        (p_a_tot, p_b_tot)
+    };
+    let x_bar_eff = (p_a_eff * p_b_eff).max(0.0).sqrt();
+    let e_1d = 2.0 * x_bb + 2.5 * x_sb + 1.1 * x_bar_eff;
 
     // 2. Local 2D TAD-corner quadrant insulation step (only when loop span >= 20 kb so quadrants are disjoint),
     //    using signed empirical-Bayes shrinkage (eliminating `-1.5 * se` zero-clamping ties).
@@ -2740,6 +3001,13 @@ mod tests {
         }
         let mat_comp = BandMatrix::from_triplets("chrComp".into(), (n as u64) * res, res, n, max_d, &comp_trips);
         let (b_comp, m_comp) = make_model(mat_comp);
+        let ins_comp = compute_diamond_insulation(&b_comp.matrix, &b_comp.mask, &m_comp)
+            .expect("expected valid diamond insulation on 300-bin chrComp");
+        let val_comp = compute_valley_eb_from_obs(&ins_comp, &ins_comp.obs_d);
+        assert!(
+            val_comp.iter().all(|&v| v < 1e-6),
+            "pure A/B compartment switch must yield zero valley_eb after poly_rate normalization"
+        );
         let pi_comp = compute_extrusion_fraction(
             &b_comp.matrix,
             &b_comp.mask,
@@ -2749,6 +3017,7 @@ mod tests {
             max_d,
             &PolymerPsfConfig::default(),
             None,
+            Some(&val_comp),
         );
         assert!(
             pi_comp < 0.05,
@@ -2773,6 +3042,15 @@ mod tests {
         let (b_tad, mut m_tad) = make_model(mat_tad);
         m_tad.c.fill(0.0);
         m_tad.kappa1 = 0.0;
+        let ins_tad = compute_diamond_insulation(&b_tad.matrix, &b_tad.mask, &m_tad)
+            .expect("expected valid diamond insulation on 300-bin chrTad");
+        let val_tad = compute_valley_eb_from_obs(&ins_tad, &ins_tad.obs_d);
+        assert!(
+            val_tad[99] > 0.3 && val_tad[199] > 0.3,
+            "true TAD walls should register strong valley_eb even with tau=0, got ({:.3}, {:.3})",
+            val_tad[99],
+            val_tad[199]
+        );
         let pi_tad = compute_extrusion_fraction(
             &b_tad.matrix,
             &b_tad.mask,
@@ -2782,6 +3060,7 @@ mod tests {
             max_d,
             &PolymerPsfConfig::default(),
             None,
+            Some(&val_tad),
         );
         assert!(
             pi_tad > 0.45,
@@ -2825,6 +3104,7 @@ mod tests {
             max_d,
             &PolymerPsfConfig::default(),
             None,
+            None,
         );
         let pi_sub = compute_extrusion_fraction(
             &b_nb.matrix,
@@ -2835,10 +3115,53 @@ mod tests {
             max_d,
             &PolymerPsfConfig::default(),
             Some((&surv_supps, &nb_ids)),
+            None,
         );
         assert!(
             pi_sub < pi_raw && pi_sub < 0.08,
             "neighbor subtraction should remove inward E-P inflation: pi_raw={pi_raw:.3} pi_sub={pi_sub:.3}"
+        );
+
+        // 4. Short (25 kb) bright pure E-P loop inside a 50 kb diamond (`deconvolve_chrom` end-to-end):
+        //    tether-subtracted `valley_eb` must NOT produce a positive-dome sign leak (`pi_ext < 0.10`).
+        let n_ep = 200usize;
+        let max_d_ep = 120usize;
+        let psf_ep = PolymerPsfConfig::default();
+        let r_ep = psf_taper_radius_bins(25_000.0, 1_000, &psf_ep);
+        let pk_ep = rouse_bridge_raw(80, 105, 80, 105, 1_000, 1.15, &psf_ep);
+        let mut ep_trips = Vec::new();
+        for i in 0..n_ep {
+            for j in (i + 1)..=(i + max_d_ep).min(n_ep - 1) {
+                let d = (j - i) as f64;
+                let mut mu = 120.0 * d.powf(-1.1);
+                let l1 = i.abs_diff(80) + j.abs_diff(105);
+                if l1 <= r_ep {
+                    let taper =
+                        0.5 * (1.0 + (std::f64::consts::PI * (l1 as f64) / ((r_ep + 1) as f64)).cos());
+                    let psi = rouse_bridge_raw(80, 105, i, j, 1_000, 1.15, &psf_ep) / pk_ep * taper;
+                    mu += 250.0 * psi;
+                }
+                ep_trips.push((i as u32, j as u32, mu.round() as f32));
+            }
+        }
+        let mat_ep = BandMatrix::from_triplets("chrEpShort".into(), (n_ep as u64) * 1_000, 1_000, n_ep, max_d_ep, &ep_trips);
+        let mask_ep = BinMask::from_valid(vec![true; n_ep], 1_000);
+        let b_ep = ChromBundle {
+            matrix: mat_ep,
+            mask: mask_ep,
+            coarse_cis: None,
+        };
+        let m_ep = fit_model_1d(&b_ep, &Model1DConfig::default());
+        let out_ep = deconvolve_chrom(&b_ep.matrix, &b_ep.mask, &m_ep, &DeconvolveConfig::default());
+        let ep_hit = out_ep
+            .loops
+            .iter()
+            .find(|l| (l.bin1 as usize).abs_diff(80) <= 1 && (l.bin2 as usize).abs_diff(105) <= 1)
+            .expect("expected bright 25 kb E-P loop to be called");
+        assert!(
+            ep_hit.extrusion_fraction < 0.10,
+            "short 25 kb pure E-P loop must not suffer positive-dome sign leak, got pi_ext={:.3}",
+            ep_hit.extrusion_fraction
         );
     }
 

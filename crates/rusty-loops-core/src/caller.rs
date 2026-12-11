@@ -3,13 +3,16 @@
 
 use std::io::{self, Write};
 
-use rayon::prelude::*;
 use tracing::info;
 
-use crate::dd::Dd;
-use crate::deconvolve::{BiophysicalLoop, DeconvolveConfig, DeconvolveOutput, SvCandidate, deconvolve_chrom};
+use crate::deconvolve::{
+    BiophysicalLoop, DeconvolveConfig, DeconvolveOutput, SvCandidate,
+    deconvolve_chrom_with_insulation,
+};
 use crate::matrix::{BandMatrix, BinMask, ChromBundle};
-use crate::model1d::{Model1D, Model1DConfig, fit_model_1d};
+use crate::model1d::{
+    DiamondInsulation, Model1D, Model1DConfig, compute_diamond_insulation, fit_model_1d,
+};
 use crate::ps_scaling::{PsScalingConfig, PsScalingSummary, analyze_ps_scaling};
 
 /// Top-level configuration for `rusty-loops`.
@@ -97,6 +100,15 @@ pub fn detect_insulation_barriers(
     mask: &BinMask,
     m: &Model1D,
 ) -> Vec<BarrierCall> {
+    let ins = compute_diamond_insulation(mat, mask, m);
+    detect_insulation_barriers_from(mat, m, ins.as_ref())
+}
+
+fn detect_insulation_barriers_from(
+    mat: &BandMatrix,
+    m: &Model1D,
+    ins: Option<&DiamondInsulation>,
+) -> Vec<BarrierCall> {
     let n = mat.n_bins;
     let bp = m.resolution.max(1);
     let n_edges = n.saturating_sub(1);
@@ -132,144 +144,15 @@ pub fn detect_insulation_barriers(
         out
     };
 
-    let win_bp: u64 = if bp >= 5_000 { 100_000 } else { 50_000 };
-    let w_bins = ((win_bp / bp) as usize).clamp(3, (m.max_dist_bins / 2).max(3));
-    if n < 2 * w_bins + 6 || n_edges < 4 || m.max_dist_bins < w_bins {
+    let Some(ins) = ins else {
         return fallback_from_tau();
-    }
-    let ignore_d = m.ignore_diags.max(1);
-    let max_span = (2 * w_bins).saturating_sub(1).min(m.max_dist_bins);
-    if max_span <= ignore_d {
-        return fallback_from_tau();
-    }
+    };
+    let w_bins = ins.w_bins;
+    let obs_d = &ins.obs_d;
+    let exp_d = &ins.exp_d;
+    let area_d = &ins.area_d;
+    let max_area = ins.max_area;
 
-    // 1. Slab-parallel exact `O(nnz)` observed diamond difference array using 106-bit `Dd`.
-    const SLAB_ROWS: usize = 2_048;
-    let n_slabs = n.div_ceil(SLAB_ROWS);
-    let obs_slabs: Vec<(usize, Vec<Dd>)> = (0..n_slabs)
-        .into_par_iter()
-        .map(|s| {
-            let r_lo = s * SLAB_ROWS;
-            let r_hi = ((s + 1) * SLAB_ROWS).min(n);
-            let k_end = (r_hi + w_bins + 1).min(n);
-            let mut diff = vec![Dd::ZERO; k_end - r_lo + 1];
-            for i in r_lo..r_hi {
-                if !mask.valid[i] || m.v[i] <= 0.0 {
-                    continue;
-                }
-                let (cols, cnts) = mat.row_slice(i);
-                let mut p = cols.partition_point(|&c| (c as usize) < i + ignore_d);
-                while p < cols.len() {
-                    let j = cols[p] as usize;
-                    let d = j - i;
-                    if d > max_span {
-                        break;
-                    }
-                    if mask.valid[j] && m.v[j] > 0.0 {
-                        let k_lo = i.max(j.saturating_sub(w_bins));
-                        let k_hi = (j - 1).min(i + w_bins - 1);
-                        if k_lo <= k_hi {
-                            let y = cnts[p] as f64;
-                            let a_idx = k_lo - r_lo;
-                            let b_idx = k_hi + 1 - r_lo;
-                            diff[a_idx] = diff[a_idx].add_f64(y);
-                            diff[b_idx] = diff[b_idx].sub_f64(y);
-                        }
-                    }
-                    p += 1;
-                }
-            }
-            (r_lo, diff)
-        })
-        .collect();
-
-    let mut obs_diff = vec![Dd::ZERO; n + 1];
-    for (r_lo, diff) in obs_slabs {
-        for (off, val) in diff.into_iter().enumerate() {
-            if val.hi != 0.0 || val.lo != 0.0 {
-                let k = r_lo + off;
-                obs_diff[k] = obs_diff[k].add_dd(val);
-            }
-        }
-    }
-    let mut obs_d = vec![0.0f64; n_edges];
-    let mut run_obs = Dd::ZERO;
-    for k in 0..n_edges {
-        run_obs = run_obs.add_dd(obs_diff[k]);
-        obs_d[k] = run_obs.to_f64().max(0.0);
-    }
-
-    // 2. Slab-parallel exact `poly_rate`-normalized expected diamond sum & valid-pair area.
-    let exp_slabs: Vec<(usize, Vec<Dd>, Vec<isize>)> = (0..n_slabs)
-        .into_par_iter()
-        .map(|s| {
-            let r_lo = s * SLAB_ROWS;
-            let r_hi = ((s + 1) * SLAB_ROWS).min(n);
-            let k_end = (r_hi + w_bins + 1).min(n);
-            let len = k_end - r_lo + 1;
-            let mut e_diff = vec![Dd::ZERO; len];
-            let mut a_diff = vec![0isize; len];
-            for i in r_lo..r_hi {
-                let vi = m.v[i];
-                if !mask.valid[i] || vi <= 0.0 {
-                    continue;
-                }
-                let j_hi = (i + max_span).min(n - 1);
-                for j in (i + ignore_d)..=j_hi {
-                    let vj = m.v[j];
-                    if !mask.valid[j] || vj <= 0.0 {
-                        continue;
-                    }
-                    let k_lo = i.max(j.saturating_sub(w_bins));
-                    let k_hi = (j - 1).min(i + w_bins - 1);
-                    if k_lo <= k_hi {
-                        let e = vi * vj * m.poly_rate(i, j).max(0.0);
-                        let a_idx = k_lo - r_lo;
-                        let b_idx = k_hi + 1 - r_lo;
-                        e_diff[a_idx] = e_diff[a_idx].add_f64(e);
-                        e_diff[b_idx] = e_diff[b_idx].sub_f64(e);
-                        a_diff[a_idx] += 1;
-                        a_diff[b_idx] -= 1;
-                    }
-                }
-            }
-            (r_lo, e_diff, a_diff)
-        })
-        .collect();
-
-    let mut exp_diff = vec![Dd::ZERO; n + 1];
-    let mut area_diff = vec![0isize; n + 1];
-    for (r_lo, ed, ad) in exp_slabs {
-        for (off, (ev, av)) in ed.into_iter().zip(ad).enumerate() {
-            let k = r_lo + off;
-            if ev.hi != 0.0 || ev.lo != 0.0 {
-                exp_diff[k] = exp_diff[k].add_dd(ev);
-            }
-            area_diff[k] += av;
-        }
-    }
-    let mut exp_d = vec![0.0f64; n_edges];
-    let mut area_d = vec![0usize; n_edges];
-    let mut run_exp = Dd::ZERO;
-    let mut run_area = 0isize;
-    for k in 0..n_edges {
-        run_exp = run_exp.add_dd(exp_diff[k]);
-        run_area += area_diff[k];
-        exp_d[k] = run_exp.to_f64().max(0.0);
-        area_d[k] = run_area.max(0) as usize;
-    }
-
-    // 3. Log2 poly_rate-normalized insulation profile with exact attainable diamond area & flank guards.
-    let max_area: usize = (ignore_d..=max_span)
-        .map(|d| {
-            if d <= w_bins {
-                d
-            } else {
-                (2 * w_bins).saturating_sub(d)
-            }
-        })
-        .sum::<usize>()
-        .max(1);
     let mut log2_ins = vec![f64::NAN; n_edges];
     for k in w_bins..n_edges.saturating_sub(w_bins) {
         if area_d[k] * 2 >= max_area && exp_d[k] >= 5.0 {
@@ -392,8 +275,15 @@ pub fn call_chrom_biophysical(
     cfg: &BiophysicalConfig,
 ) -> ChromBiophysicalResult {
     let model = fit_model_1d(bundle, &cfg.model1d);
-    let barriers = detect_insulation_barriers(&bundle.matrix, &bundle.mask, &model);
-    let output = deconvolve_chrom(&bundle.matrix, &bundle.mask, &model, &cfg.deconvolve);
+    let ins = compute_diamond_insulation(&bundle.matrix, &bundle.mask, &model);
+    let barriers = detect_insulation_barriers_from(&bundle.matrix, &model, ins.as_ref());
+    let output = deconvolve_chrom_with_insulation(
+        &bundle.matrix,
+        &bundle.mask,
+        &model,
+        &cfg.deconvolve,
+        ins.as_ref(),
+    );
 
     let n_barriers = barriers.len();
     let n_stripes = model.active_right_stripes.len() + model.active_left_stripes.len();

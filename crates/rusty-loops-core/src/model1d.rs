@@ -247,17 +247,22 @@ impl Model1D {
     /// using symmetric `±10 kb` barrier windows and `±5 kb` L1 directional stripe windows.
     #[inline]
     pub fn extrusion_corner_features(&self, a: usize, b: usize) -> (f64, f64) {
-        let (x_bb, x_sb, _) = self.extrusion_corner_features_full(a, b);
+        let (x_bb, x_sb, _, _, _, _, _, _) = self.extrusion_corner_features_full(a, b);
         (x_bb, x_sb)
     }
 
-    /// Extended 1D extrusion-corner basis features `(x_bb, x_sb, x_bar_tot)` where `x_bar_tot`
-    /// captures unpolarized / geometric-mean barrier presence `sqrt(p_a_tot * p_b_tot)` across
-    /// both anchors (preventing false zeroing when polarity is noisy on sparse 2 kb maps).
+    /// Extended 1D extrusion-corner basis features `(x_bb, x_sb, p_a_tot, p_b_tot, la_lo, la_hi, rb_lo, rb_hi)`
+    /// returning per-anchor total barrier probabilities and their exact disjoint edge ranges so
+    /// downstream callers can deduplicate continuous diagonal insulation valleys against L1 `tau`.
+    #[allow(clippy::type_complexity)]
     #[inline]
-    pub fn extrusion_corner_features_full(&self, a: usize, b: usize) -> (f64, f64, f64) {
+    pub fn extrusion_corner_features_full(
+        &self,
+        a: usize,
+        b: usize,
+    ) -> (f64, f64, f64, f64, usize, usize, usize, usize) {
         if b <= a || b >= self.n_bins {
-            return (0.0, 0.0, 0.0);
+            return (0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0);
         }
         let res = self.resolution.max(1);
         let d_bins = b - a;
@@ -322,8 +327,7 @@ impl Model1D {
 
         let x_bb = p_a_left * p_b_right;
         let x_sb = p_a_sr * p_b_sl + 0.4 * (p_a_sr * p_b_right + p_a_left * p_b_sl);
-        let x_bar_tot = (p_a_tot * p_b_tot).max(0.0).sqrt();
-        (x_bb, x_sb, x_bar_tot)
+        (x_bb, x_sb, p_a_tot, p_b_tot, la_lo, la_hi, rb_lo, rb_hi)
     }
 
     /// Total edge barrier vector `tau_left + tau_right`.
@@ -1541,7 +1545,13 @@ fn fit_stripe_1d_profile(
         1.0
     } else {
         raw_blk_oe.sort_unstable_by(|a, b| a.total_cmp(b));
-        raw_blk_oe[raw_blk_oe.len() / 2].max(1.0)
+        let mid = raw_blk_oe.len() / 2;
+        let m_val = if raw_blk_oe.len().is_multiple_of(2) {
+            0.5 * (raw_blk_oe[mid - 1] + raw_blk_oe[mid])
+        } else {
+            raw_blk_oe[mid]
+        };
+        m_val.max(1.0)
     };
     let dot_fold_thr = (1.8 * med_oe).max(2.0);
     let mut cont_z: Vec<(f64, usize)> = (0..cont_len)
@@ -1809,7 +1819,12 @@ fn fit_directional_stripes(
             if !buf.is_empty() {
                 checked_any = true;
                 buf.sort_unstable_by(|a, b| a.total_cmp(b));
-                let med = buf[buf.len() / 2];
+                let mid = buf.len() / 2;
+                let med = if buf.len().is_multiple_of(2) {
+                    0.5 * (buf[mid - 1] + buf[mid])
+                } else {
+                    buf[mid]
+                };
                 if c_val < 1.12 * med {
                     return false;
                 }
@@ -1827,7 +1842,12 @@ fn fit_directional_stripes(
             if !buf.is_empty() {
                 checked_any = true;
                 buf.sort_unstable_by(|a, b| a.total_cmp(b));
-                let med = buf[buf.len() / 2];
+                let mid = buf.len() / 2;
+                let med = if buf.len().is_multiple_of(2) {
+                    0.5 * (buf[mid - 1] + buf[mid])
+                } else {
+                    buf[mid]
+                };
                 if c_val < 1.12 * med {
                     return false;
                 }
@@ -2529,6 +2549,177 @@ fn nms_1d(vals: &[f64]) -> Vec<f64> {
     out
 }
 
+/// Precomputed `poly_rate`-normalized `W × W` sliding-diamond insulation sums shared by
+/// canonical TAD boundary detection (`caller.rs`) and tether-subtracted `pi_ext` (`deconvolve.rs`).
+#[derive(Debug, Clone)]
+pub struct DiamondInsulation {
+    pub obs_d: Vec<f64>,
+    pub exp_d: Vec<f64>,
+    pub area_d: Vec<usize>,
+    pub max_area: usize,
+    pub w_bins: usize,
+    pub ignore_d: usize,
+    pub max_span: usize,
+}
+
+/// Compute exact `O(nnz + n * w_bins)` `poly_rate`-normalized `W × W` sliding-diamond sums via
+/// deterministic slab-parallel 1D double-double (`Dd`) difference arrays. Returns `None` if the
+/// chromosome is too short for the `50–100 kb` diamond window.
+pub fn compute_diamond_insulation(
+    mat: &BandMatrix,
+    mask: &BinMask,
+    m: &Model1D,
+) -> Option<DiamondInsulation> {
+    let n = mat.n_bins;
+    let bp = m.resolution.max(1);
+    let n_edges = n.saturating_sub(1);
+    let win_bp: u64 = if bp >= 5_000 { 100_000 } else { 50_000 };
+    let w_bins = ((win_bp / bp) as usize).clamp(3, (m.max_dist_bins / 2).max(3));
+    if n < 2 * w_bins + 6 || n_edges < 4 || m.max_dist_bins < w_bins {
+        return None;
+    }
+    let ignore_d = m.ignore_diags.max(1);
+    let max_span = (2 * w_bins).saturating_sub(1).min(m.max_dist_bins);
+    if max_span <= ignore_d {
+        return None;
+    }
+
+    const SLAB_ROWS: usize = 2_048;
+    let n_slabs = n.div_ceil(SLAB_ROWS);
+    let obs_slabs: Vec<(usize, Vec<Dd>)> = (0..n_slabs)
+        .into_par_iter()
+        .map(|s| {
+            let r_lo = s * SLAB_ROWS;
+            let r_hi = ((s + 1) * SLAB_ROWS).min(n);
+            let k_end = (r_hi + w_bins + 1).min(n);
+            let mut diff = vec![Dd::ZERO; k_end - r_lo + 1];
+            for i in r_lo..r_hi {
+                if !mask.valid[i] || m.v[i] <= 0.0 {
+                    continue;
+                }
+                let (cols, cnts) = mat.row_slice(i);
+                let mut p = cols.partition_point(|&c| (c as usize) < i + ignore_d);
+                while p < cols.len() {
+                    let j = cols[p] as usize;
+                    let d = j - i;
+                    if d > max_span {
+                        break;
+                    }
+                    if mask.valid[j] && m.v[j] > 0.0 {
+                        let k_lo = i.max(j.saturating_sub(w_bins));
+                        let k_hi = (j - 1).min(i + w_bins - 1);
+                        if k_lo <= k_hi {
+                            let y = cnts[p] as f64;
+                            let a_idx = k_lo - r_lo;
+                            let b_idx = k_hi + 1 - r_lo;
+                            diff[a_idx] = diff[a_idx].add_f64(y);
+                            diff[b_idx] = diff[b_idx].sub_f64(y);
+                        }
+                    }
+                    p += 1;
+                }
+            }
+            (r_lo, diff)
+        })
+        .collect();
+
+    let mut obs_diff = vec![Dd::ZERO; n + 1];
+    for (r_lo, diff) in obs_slabs {
+        for (off, val) in diff.into_iter().enumerate() {
+            if val.hi != 0.0 || val.lo != 0.0 {
+                let k = r_lo + off;
+                obs_diff[k] = obs_diff[k].add_dd(val);
+            }
+        }
+    }
+    let mut obs_d = vec![0.0f64; n_edges];
+    let mut run_obs = Dd::ZERO;
+    for k in 0..n_edges {
+        run_obs = run_obs.add_dd(obs_diff[k]);
+        obs_d[k] = run_obs.to_f64().max(0.0);
+    }
+
+    let exp_slabs: Vec<(usize, Vec<Dd>, Vec<isize>)> = (0..n_slabs)
+        .into_par_iter()
+        .map(|s| {
+            let r_lo = s * SLAB_ROWS;
+            let r_hi = ((s + 1) * SLAB_ROWS).min(n);
+            let k_end = (r_hi + w_bins + 1).min(n);
+            let len = k_end - r_lo + 1;
+            let mut e_diff = vec![Dd::ZERO; len];
+            let mut a_diff = vec![0isize; len];
+            for i in r_lo..r_hi {
+                let vi = m.v[i];
+                if !mask.valid[i] || vi <= 0.0 {
+                    continue;
+                }
+                let j_hi = (i + max_span).min(n - 1);
+                for j in (i + ignore_d)..=j_hi {
+                    let vj = m.v[j];
+                    if !mask.valid[j] || vj <= 0.0 {
+                        continue;
+                    }
+                    let k_lo = i.max(j.saturating_sub(w_bins));
+                    let k_hi = (j - 1).min(i + w_bins - 1);
+                    if k_lo <= k_hi {
+                        let e = vi * vj * m.poly_rate(i, j).max(0.0);
+                        let a_idx = k_lo - r_lo;
+                        let b_idx = k_hi + 1 - r_lo;
+                        e_diff[a_idx] = e_diff[a_idx].add_f64(e);
+                        e_diff[b_idx] = e_diff[b_idx].sub_f64(e);
+                        a_diff[a_idx] += 1;
+                        a_diff[b_idx] -= 1;
+                    }
+                }
+            }
+            (r_lo, e_diff, a_diff)
+        })
+        .collect();
+
+    let mut exp_diff = vec![Dd::ZERO; n + 1];
+    let mut area_diff = vec![0isize; n + 1];
+    for (r_lo, ed, ad) in exp_slabs {
+        for (off, (ev, av)) in ed.into_iter().zip(ad).enumerate() {
+            let k = r_lo + off;
+            if ev.hi != 0.0 || ev.lo != 0.0 {
+                exp_diff[k] = exp_diff[k].add_dd(ev);
+            }
+            area_diff[k] += av;
+        }
+    }
+    let mut exp_d = vec![0.0f64; n_edges];
+    let mut area_d = vec![0usize; n_edges];
+    let mut run_exp = Dd::ZERO;
+    let mut run_area = 0isize;
+    for k in 0..n_edges {
+        run_exp = run_exp.add_dd(exp_diff[k]);
+        run_area += area_diff[k];
+        exp_d[k] = run_exp.to_f64().max(0.0);
+        area_d[k] = run_area.max(0) as usize;
+    }
+
+    let max_area: usize = (ignore_d..=max_span)
+        .map(|d| {
+            if d <= w_bins {
+                d
+            } else {
+                (2 * w_bins).saturating_sub(d)
+            }
+        })
+        .sum::<usize>()
+        .max(1);
+
+    Some(DiamondInsulation {
+        obs_d,
+        exp_d,
+        area_d,
+        max_area,
+        w_bins,
+        ignore_d,
+        max_span,
+    })
+}
+
 /// Negative-Binomial log-likelihood kernel (up to `ln(Gamma(y+1))` constant independent of `mu`).
 #[inline]
 pub fn nb_loglik_kernel(y: f64, mu: f64, phi: f64) -> f64 {
@@ -2779,5 +2970,43 @@ mod tests {
             "multigrid 1 kb TAD-boundary rightward stripe at bin 100 should be recovered, got {}",
             m.gamma_right[100]
         );
+    }
+
+    #[test]
+    fn moderate_5kb_stripe_passes_continuity_and_null_is_rejected() {
+        // Verify `5 kb` single-bin (`blk = 1`, `dil_bins = 0`) continuity + even-length `med_oe`
+        // cleanly separates a continuous `5 kb` extrusion stripe from a `1.0x` Poisson null.
+        let mut st = 2026u64;
+        let mut next_u = || -> f64 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st as f64) / (u64::MAX as f64)
+        };
+        let mut sample_pois = |lam: f64| -> f64 {
+            let l = (-lam).exp();
+            let mut k = 0u32;
+            let mut p = 1.0f64;
+            loop {
+                k += 1;
+                p *= next_u().max(1e-15);
+                if p <= l {
+                    return (k - 1) as f64;
+                }
+            }
+        };
+        let mut stripe_rows = Vec::with_capacity(60);
+        let mut null_rows = Vec::with_capacity(60);
+        for k in 0..60 {
+            let d = (k + 2) as f64;
+            let bg = 2.2 * d.powf(-0.20);
+            let basis = 2.5 * d.powf(-0.15) * (-d / 80.0).exp();
+            stripe_rows.push((sample_pois(bg + 2.0 * basis), bg, basis, 0.05));
+            null_rows.push((sample_pois(bg), bg, basis, 0.05));
+        }
+        let (g_real, _) = fit_stripe_1d_profile(&stripe_rows, 60, 1.0, 0.9, 60.0, 65.0, 4.0, 1, 0);
+        let (g_null, _) = fit_stripe_1d_profile(&null_rows, 60, 1.0, 1.0, 65.0, 65.0, 4.0, 1, 0);
+        assert!(g_real > 0.0, "continuous 5 kb stripe should survive continuity gate, got {g_real}");
+        assert_eq!(g_null, 0.0, "5 kb null must be rejected, got {g_null}");
     }
 }

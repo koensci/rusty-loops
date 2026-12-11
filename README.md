@@ -20,7 +20,7 @@ cargo build --release
   --sv-out sv_blocks.bedpe \
   --max-dist 2000000 -t 8 -v
 
-# Run unit & property tests (34 tests: Prony adjoint, insulation barriers, sparse/punctate/multigrid stripes, fBm hubs, P(s) scaling, Z_1kb, I/O, determinism)
+# Run unit & property tests (35 tests: Prony adjoint, insulation barriers, stripes, TauProfile, fBm hubs, P(s) scaling, Z_1kb, I/O, determinism)
 cargo test --workspace
 
 # Run the pure-Rust decorrelated 3D off-lattice Langevin bead-spring polymer benchmark
@@ -44,14 +44,14 @@ cargo run --release --example polymer3d_bench
 ### 0. Standard-Tool & `0.0.1 → 0.1.0` Mixed-Model Summary
 
 - **4DN HFFc6 `1 kb` (`chr2+chr17` vs `4DNFI32J1C6W`, `±5 kb`):**
-  - **`loris 0.1.0` (Mixed Model):** **`19.0 s`**, `1.25 GB`, `n = 10,537` — **`Multi>=2` F1 = `48.82%`** (`P = 43.9%`, `R = 55.0%`, **`+7.7 pp` precision / `+3.2 pp` F1** vs `0.0.1`), **`AnyAb` F1 = `34.03%`**, matched top-`3,419` **`Multi>=2` P = `70.2%` / F1 = `44.03%`** (**#1 of all 4 callers**), `hub_size >= 3` CV AUROC `0.690 → 0.711` (`+0.021`).
+  - **`loris 0.1.0` (Mixed Model):** **`17.3 s`**, `1.23 GB`, `n = 9,684` — **`Multi>=2` F1 = `50.11%`** (`P = 47.1%`, `R = 53.6%`, **`+10.9 pp` precision / `+4.5 pp` F1** vs `0.0.1`), **`AnyAb` F1 = `34.64%`**, matched top-`3,419` **`Multi>=2` P = `71.3%` / F1 = `44.54%`** (**#1 of all 4 callers**, `AnyAb` P `60.5%`), `hub_size >= 3` CV AUROC `0.694 → 0.708` (`+0.014`).
   - `loris 0.0.1` *(pure 1D+PSF)*: `24.8 s`, `1.21 GB`, `n = 14,681` — `Multi>=2` F1 = `45.62%` (`P = 36.2%`, `R = 61.7%`), `AnyAb` F1 = `32.97%`.
   - `rusty-hiccups` (`p=5, w=10`): `3.14 s`, `1.56 GB`, `n = 3,490` — `Multi>=2` F1 = `42.64%` (`P = 66.3%`, `R = 31.4%`), `AnyAb` F1 = `29.13%`.
-  - `cooltools dots` Python API (`p=5, w=10`): `363.3 s` (**19× slower**), `3.53 GB`, `n = 3,419` — `Multi>=2` F1 = `41.36%`, `AnyAb` F1 = `28.43%`.
-  - `Mustache 1.3.3` (`pt < 0.05` / `< 0.10`): `1,838.8 s` (**97× slower**), `6.98 GB`, `n = 3,665 / 4,395` — `Multi>=2` F1 = `40.94% / 40.53%`, `AnyAb` F1 = `30.70% / 31.66%`.
+  - `cooltools dots` Python API (`p=5, w=10`): `363.3 s` (**21× slower**), `3.53 GB`, `n = 3,419` — `Multi>=2` F1 = `41.36%`, `AnyAb` F1 = `28.43%`.
+  - `Mustache 1.3.3` (`pt < 0.05` / `< 0.10`): `1,838.8 s` (**106× slower**), `6.98 GB`, `n = 3,665 / 4,395` — `Multi>=2` F1 = `40.94% / 40.53%`, `AnyAb` F1 = `30.70% / 31.66%`.
 - **Targeted RCMC `WT_BR1` (`chr5+chr8` vs `MicrocompartmentLoops_PlusMin1kb.bedpe`):**
-  - `1 kb`: `loris 0.1.0` **`5.45 s`** / `139 MB` (`±3 kb` P=`62.5%` F1=`39.75%`, `±5 kb` **F1=`48.41%`** — **`+4.5 pp` vs `0.0.1`, edging past `cooltools` `48.26%` in 54× less time**) vs `cooltools` API `295.5 s` (`48.26%`), `rusty-hiccups` `0.25 s` (`54.41%`), and `Mustache 1.3.3` `497.1 s` (`64.59%`).
-  - `500 bp`: `loris 0.1.0` **`8.76 s`** / `258 MB` (`±3 kb` F1=`44.24%`, `±5 kb` P=`68.4%` F1=`51.77%`) vs `cooltools` API `859.4 s` / `2.18 GB` (`±5 kb` F1=`59.41%`, **98× slower**) and `rusty-hiccups` `0.67 s` / `116 MB` (`±5 kb` F1=`61.88%`).
+  - `1 kb`: `loris 0.1.0` **`5.15 s`** / `171 MB` (`±3 kb` P=`59.1%` F1=`38.87%`, `±5 kb` **F1=`48.10%`** — **`+4.1 pp` vs `0.0.1`, matching `cooltools` `48.26%` in 57× less time**; `chr5` `54.6%`) vs `cooltools` API `295.5 s` (`48.26%`), `rusty-hiccups` `0.25 s` (`54.41%`), and `Mustache 1.3.3` `497.1 s` (`64.59%`).
+  - `500 bp`: `loris 0.1.0` **`9.33 s`** / `256 MB` (`±3 kb` F1=`44.05%`, `±5 kb` P=`68.0%` F1=`51.67%`; `chr5` `58.5%`, `chr8` P `72.8%`) vs `cooltools` API `859.4 s` / `2.18 GB` (`±5 kb` F1=`59.41%`, **92× slower**) and `rusty-hiccups` `0.67 s` / `116 MB` (`±5 kb` F1=`61.88%`).
 - **TAD Barriers vs `cooltools insulation` (`HFF chr2`, blind ENCODE CTCF):**
   - `10 kb`: `loris 0.1.0` **`1.19 s` / `152 MB`** (`n = 658`, **`82.7%` CTCF**) vs `cooltools insulation` `2.31 s` / `1.19 GB` (`n = 689`, `81.9%` CTCF) — **higher CTCF precision in 2× less time and 8× less RAM**.
   - `1 kb`: `loris 0.1.0` **`13.89 s` / `1.06 GB`** (`n = 2,545`, **`56.8%` CTCF**) vs `cooltools insulation` `99.27 s` / `2.99 GB` (`38.1%` / `39.5%` CTCF) — **`+17 pp` higher CTCF precision in 7.1× less time**.
@@ -60,7 +60,7 @@ cargo run --release --example polymer3d_bench
   - Depth-matched `GSE178982 chr1 5 kb`: `loris 0.1.0` **`1.20 s` / `154 MB`** (`26 → 0`, **`100.0%` collapse**) vs `Stripenn` `104.94 s` / **`18.7 GB`** (`158 → 12`, `92.4%` collapse) — **87× faster, 121× less RAM**.
 - **$P(s)$ Scaling vs `cooltools expected-cis`:** agrees within `3–11%` across HFF `1 kb`/`10 kb`, `RAD21-UT`, `WAPL-UT`, and `WAPL-AID`, while cleanly flagging `RAD21-AID` as having no cohesin shoulder (`0 bp`, `shoulder = false`).
 - **SV Quarantine on Rearranged Cancer Map (`ENCODE A673 10 kb`, 24 chroms):** flags `526` rearrangement blocks and quarantines **`477` spurious loops** (`17,919` vs `18,396`, whole genome in `35.7 s` / `588 MB`), with zero recall loss on diploid HFF/RCMC.
-- **9-Variant Ablation Study (`BLOGPOST.md`):** disabling 1D barriers drops HFF `1 kb` F1 `-5.7 pp` and inflates `RAD21-UT` `2 kb` calls `+44%`; disabling multi-tether OMP collapses RCMC F1 `4×`; AbLE `abs_loop_prob` holds `0.83×` (`5 kb / 2 kb`, $\rho = 0.83$) and `1.22×` (`30%` thinning, $\rho = 0.86$) vs raw summit O/E drifting `0.57×` and `1.62×`; `loris 0.1.0` raises depth-matched `GSE178982` `2 kb` `pi_ext` AUROC `0.7139 → 0.7476` (`0%` zero-tie mass) and cuts `polymer3d_bench` WT FPs by `45%` (`11 → 6`, `F1 = 0.75`, `0` pure-null FPs, `100%` recall, `pi_ext` `1.00` vs `0.05`).
+- **9-Variant Ablation Study (`BLOGPOST.md`):** disabling 1D barriers drops HFF `1 kb` F1 `-5.7 pp` and inflates `RAD21-UT` `2 kb` calls `+44%`; disabling multi-tether OMP collapses RCMC F1 `4×`; AbLE `abs_loop_prob` holds `0.83×` (`5 kb / 2 kb`, $\rho = 0.83$) and `1.22×` (`30%` thinning, $\rho = 0.86$) vs raw summit O/E drifting `0.57×` and `1.62×`; `loris 0.1.0` raises depth-matched `GSE178982` `2 kb` `pi_ext` AUROC `0.7139 → 0.7576` (`0%` zero-tie mass) and cuts `polymer3d_bench` WT FPs by `73%` (`11 → 3`, `F1 = 0.857`, `0` pure-null FPs, `100%` recall, `pi_ext` `1.00` vs `0.05`, perfect permanent & async bystander inversion).
 
 All `GSE178982` comparisons below are **strictly depth-matched** via exact binomial pixel thinning (`RAD21-AID` thinned to `RAD21-UT` cis contact count at `p_keep = 0.330` at 2 kb / `0.337` at 5 kb; `WAPL-AID` thinned to `WAPL-UT` at `p_keep = 0.430` / `0.424`) with identical `--max-dist` across callers. All strata and unfavorable metrics are reported transparently.
 
