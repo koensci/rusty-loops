@@ -1,4 +1,4 @@
-# Building `loris`: Mixing Polymer-Inspired Statistics and Local 2D Guards for High-Resolution Micro-C
+# Building `rusty-loops`: Mixing Polymer-Inspired Statistics and Local 2D Guards for High-Resolution Micro-C
 
 *An experimental proof-of-concept (`v0.1.0`; CLI binary `rusty-loops`) asking a concrete question: when you replace pure image-processing loop callers with a structured Negative-Binomial model and sparse deconvolution, what actually improves on real data—and where do simpler 2D callers still win?*
 
@@ -15,17 +15,17 @@ At **500 bp – 2 kb Micro-C and RCMC resolution**, however, treating pixels as 
 3. **Raw fold enrichment (`O/E`) drifts with resolution and depth.** Summit `O/E` nearly halves from 2 kb to 5 kb and inflates >1.6× when sequencing depth drops to 30%.
 4. **Pairwise contacts conflate direct tethers with chain bystanders.** If anchor $A$ binds $B$ and $B$ binds $C$, polymer connectivity pulls $A$ and $C$ closer even with zero direct $A\!-\!C$ attraction.
 
-Inverse-polymer methods (PHi-C [4], HIPPS-DIMES [5], HLM [6], AbLE [7], and Polovnikov $P(s)$ log-derivative inversion [8]) each address part of this gap, but full inverse-polymer solvers rarely scale to $2.5 \times 10^5$ bins per chromosome at 1 kb. **`loris` (`v0.1.0`)** is a single-pass, CPU-only, bit-deterministic Rust engine combining a **structured Negative-Binomial 1D null, polymer-shaped sparse OMP deconvolution, and local 2D guards**—running genome-wide at 500 bp – 10 kb in seconds.
+Inverse-polymer methods (PHi-C [4], HIPPS-DIMES [5], HLM [6], AbLE [7], and Polovnikov $P(s)$ log-derivative inversion [8]) each address part of this gap, but full inverse-polymer solvers rarely scale to $2.5 \times 10^5$ bins per chromosome at 1 kb. **`rusty-loops` (`v0.1.0`)** is a single-pass, CPU-only, bit-deterministic Rust engine combining a **structured Negative-Binomial 1D null, polymer-shaped sparse OMP deconvolution, and local 2D guards**—running genome-wide at 500 bp – 10 kb in seconds.
 
-**The honest headline up front:** under strict one-to-one matching against independent non-Micro-C ground truth, `loris` does **not** magically beat every caller at its default threshold (default-threshold F1 is a four-way tie because `loris` operates at a more liberal recall point). Where `loris` genuinely wins is **loop ranking** (**`+4.3` to `+6.4 pp`** matched-$K$ precision on independent non-Micro-C truth; **`+25` to `+33 pp`** matched-$K$ biological replicate reproducibility on unseen RCMC loci), **`1 kb` TAD barriers**, **directional stripes**, and **21–108× speed over Python tools**.
+**The honest headline up front:** under strict one-to-one matching against independent non-Micro-C ground truth, `rusty-loops` does **not** magically beat every caller at its default threshold (default-threshold F1 is a four-way tie because `rusty-loops` operates at a more liberal recall point). Where `rusty-loops` genuinely wins is **loop ranking** (**`+4.3` to `+6.4 pp`** matched-$K$ precision on independent non-Micro-C truth; **`+25` to `+33 pp`** matched-$K$ biological replicate reproducibility on unseen RCMC loci), **`1 kb` TAD barriers**, **directional stripes**, and **21–108× speed over Python tools**.
 
 ---
 
-## How `loris` Works
+## How `rusty-loops` Works
 
-![Joint 1D + 2D biophysical decomposition in loris](docs/figures/fig1_biophysical_decomposition.png)
+![Joint 1D + 2D biophysical decomposition in rusty-loops](docs/figures/fig1_biophysical_decomposition.png)
 
-Instead of scoring pixels independently against a square donut, `loris` fits raw cis counts $Y_{ij}$ inside a sparse banded CSR slab ($1 \le j - i \le d_{\max}$) with a Negative-Binomial generative model:
+Instead of scoring pixels independently against a square donut, `rusty-loops` fits raw cis counts $Y_{ij}$ inside a sparse banded CSR slab ($1 \le j - i \le d_{\max}$) with a Negative-Binomial generative model:
 
 $$
 Y_{ij} \sim \mathrm{NB}\!\left(\mu_{ij},\,\phi(j-i)\right), \qquad
@@ -47,13 +47,13 @@ Five sparse stages run per chromosome (`#![forbid(unsafe_code)]`, bit-identical 
    - **Fixed-radius loop excess (`abs_loop_prob`):** Integrates post-deconvolution excess within a 5 kb disk scaled by `--able-k 0.25` (an empirical Micro-C calibration inspired by AbLE [7], not a first-principles constant across assays).
    - **Effective-equilibrium Gaussian hub network (`direct_fraction`, `direct_spring_k`):** For multi-anchor hubs (`hub_size >= 3`), fits a fractional Brownian motion (fBm) maximum-entropy spring network $L = L_0(\mathrm{fBm}) + \sum k_{uv}(e_u - e_v)(e_u - e_v)^\top$ (same equilibrium approximation as PHi-C / HIPPS-DIMES / HLM [4–6]) to flag likely direct tethers vs. polymer bystanders.
 
-![Core biophysical mechanisms inside loris: Rouse-bridge PSF OMP and per-hub fBm network inversion](docs/figures/fig2_psf_omp_and_hub_schematic.png)
+![Core biophysical mechanisms inside rusty-loops: Rouse-bridge PSF OMP and per-hub fBm network inversion](docs/figures/fig2_psf_omp_and_hub_schematic.png)
 
 ---
 
 ## Lesson 1 (`0.0.1` Ablations): Why Pure 1D Physics Wasn't Enough
 
-We first built a pure 1D+PSF baseline (`loris 0.0.1`) and ran a 9-variant leave-one-out ablation across 4DN HFFc6 `1 kb` [9], mESC RCMC `1 kb`/`500 bp` [10], depth-matched `GSE178982` `2 kb` (`RAD21-UT` vs `RAD21-AID`) [11], and ENCODE A673 `10 kb`.
+We first built a pure 1D+PSF baseline (`rusty-loops 0.0.1`) and ran a 9-variant leave-one-out ablation across 4DN HFFc6 `1 kb` [9], mESC RCMC `1 kb`/`500 bp` [10], depth-matched `GSE178982` `2 kb` (`RAD21-UT` vs `RAD21-AID`) [11], and ENCODE A673 `10 kb`.
 
 ![Biophysical ablation study across HFFc6, RCMC, GSE178982, and AbLE calibration](docs/figures/fig3_ablation_study.png)
 
@@ -64,7 +64,7 @@ Four findings drove the `v0.1.0` redesign:
 3. **$l_p$ behaves as a tunable kernel width.** Narrowing `--lp-bp` to `500 bp` raised HFF `1 kb` F1 (`+2.3 pp`) by tightening halos, but hurt RCMC `500 bp` (`-1.5 pp`). Default `1500 bp` compromises across `500 bp – 2 kb`.
 4. **Fixed-radius excess beats raw summit `O/E` for stability.** On `GSE178982 RAD21-UT`, raw summit `O/E` drifted `0.57×` from `2 kb → 5 kb` ($\rho = 0.76$) and `1.62×` under `30%` depth thinning ($\rho = 0.78$), whereas `abs_loop_prob` stayed at `0.83×` ($\rho = 0.83$) and `1.22×` ($\rho = 0.86$).
 
-In **`loris 0.1.0`**, we kept the biophysical core and added targeted local-2D guards: the **post-OMP 2D Donut+LL pedestal**, **transverse-ridge stripe filtering**, **polymer-normalized sliding-diamond TAD barriers**, **distance-stratified $\tau(s)$ calibration**, and **tether-subtracted anchor insulation inside $\pi_{\mathrm{ext}}$**. *(We also tested fixed-box 3-scale PSF selection `--multiscale-psf`; it shifted F1 by `-0.15` to `-0.70 pp`, so it remains opt-in.)*
+In **`rusty-loops 0.1.0`**, we kept the biophysical core and added targeted local-2D guards: the **post-OMP 2D Donut+LL pedestal**, **transverse-ridge stripe filtering**, **polymer-normalized sliding-diamond TAD barriers**, **distance-stratified $\tau(s)$ calibration**, and **tether-subtracted anchor insulation inside $\pi_{\mathrm{ext}}$**. *(We also tested fixed-box 3-scale PSF selection `--multiscale-psf`; it shifted F1 by `-0.15` to `-0.70 pp`, so it remains opt-in.)*
 
 ---
 
@@ -73,7 +73,7 @@ In **`loris 0.1.0`**, we kept the biophysical core and added targeted local-2D g
 All benchmarks ran on Apple Silicon (`8` threads) against unmodified **`cooltools` 0.7.1** [2], **`Mustache` 1.3.3** [3], **`Stripenn` 1.1.65.22** [12], and **`rusty-hiccups` `v0.0.2`**.
 
 > **Important methodological notes:**
-> 1. **Strict one-to-one matching:** Standard many-to-one BEDPE matching lets dense loop clusters claim the same truth call multiple times (inflating `loris` by `+3.8 pp` F1 vs `<= 0.7 pp` precision for NMS callers). Every loop F1/precision below uses **strict 1:1 maximum-cardinality bipartite matching**.
+> 1. **Strict one-to-one matching:** Standard many-to-one BEDPE matching lets dense loop clusters claim the same truth call multiple times (inflating `rusty-loops` by `+3.8 pp` F1 vs `<= 0.7 pp` precision for NMS callers). Every loop F1/precision below uses **strict 1:1 maximum-cardinality bipartite matching**.
 > 2. **Removing same-data Micro-C circularity:** `88.4%` of 4DN's `Multi>=2` HFFc6 truth (`4DNFI32J1C6W`) includes Micro-C calls from the *same* HFFc6 map. We therefore report **independent orthogonal truth (`Ortho>=2`: $\ge 2$ non-Micro-C assays, $N = 4{,}707$)** alongside `Multi>=2` ($N = 8{,}154$).
 > 3. **Development vs. held-out data:** HFF `chr2+chr17`, RCMC `chr5+chr8`, and `GSE178982` were inspected during development (so they are development-set benchmarks). Section 4 evaluates **three completely unseen RCMC loci** (`chr3` *Sox2*, `chr6` *Nanog*, `chr18` *Fbn2*) with frozen parameters.
 
@@ -83,51 +83,51 @@ All benchmarks ran on Apple Silicon (`8` threads) against unmodified **`cooltool
 
 | Caller | Wall Time | Peak RSS | Loops | **`Ortho>=2` Top-`3,419` P** *(non-Micro-C)* | `Ortho>=2` All F1 (P / R) | `Multi>=2` All F1 (P / R) | `Multi>=2` Top-`3,419` P |
 |---|---:|---:|---:|---:|---|---|---:|
-| **`loris 0.1.0`** | **17.1 s** | **1.16 GiB** | 9,684 | **51.7%** | 37.4% (27.8 / **57.2**) | **46.3%** (42.7 / **50.7**) | **69.6%** |
-| `loris 0.0.1` | 24.8 s | 1.21 GiB | 14,681 | 51.0% | 30.4% (20.1 / 62.6) | 42.1% (32.7 / 58.9) | 68.9% |
+| **`rusty-loops 0.1.0`** | **17.1 s** | **1.16 GiB** | 9,684 | **51.7%** | 37.4% (27.8 / **57.2**) | **46.3%** (42.7 / **50.7**) | **69.6%** |
+| `rusty-loops 0.0.1` | 24.8 s | 1.21 GiB | 14,681 | 51.0% | 30.4% (20.1 / 62.6) | 42.1% (32.7 / 58.9) | 68.9% |
 | `rusty-hiccups` (`p=5, w=10`) | **3.14 s** | 1.56 GiB | 3,490 | 46.7% | 39.1% (**46.0** / 34.1) | 39.7% (**66.2** / 28.3) | 67.0% |
 | `cooltools` API (`p=5, w=10`)* | 363.3 s | 3.53 GiB | 3,419 | 45.3% | 38.1% (45.3 / 32.9) | 38.4% (65.0 / 27.3) | 65.0% |
 | `Mustache 1.3.3` (`pt < 0.05`) | 1,838.8 s | 6.98 GiB | 3,665 | 47.4% | **39.4%** (45.0 / 35.0) | 37.5% (60.4 / 27.1) | 62.9% |
 
 *\*`cooltools dots` CLI rejects `< 4 kb`; timings use `cooltools.dots()` API. Diagonal-shifted chance precision is `1.0–1.5%` for all callers.*
 
-**Takeaway:** On completely Micro-C-independent `Ortho>=2` truth, default-threshold F1 is essentially a tie (`37.4–39.4%`) because `loris` calls `2.8×` more loops (`+20 pp` higher recall, lower raw precision). **At matched call count (`K = 3,419`), `loris 0.1.0` clearly leads every caller (`51.7%` vs `45.3–47.4%`, `+4.3` to `+6.4 pp`)** while running **21× faster than `cooltools`** and **108× faster than `Mustache`** in **6× less RAM**. Controlling for `LRT` on `hub_size >= 3` loops, `direct_fraction` adds a modest **`+0.013`** 5-fold CV AUROC (`0.694 → 0.708`) for predicting antibody-supported loops.
+**Takeaway:** On completely Micro-C-independent `Ortho>=2` truth, default-threshold F1 is essentially a tie (`37.4–39.4%`) because `rusty-loops` calls `2.8×` more loops (`+20 pp` higher recall, lower raw precision). **At matched call count (`K = 3,419`), `rusty-loops 0.1.0` clearly leads every caller (`51.7%` vs `45.3–47.4%`, `+4.3` to `+6.4 pp`)** while running **21× faster than `cooltools`** and **108× faster than `Mustache`** in **6× less RAM**. Controlling for `LRT` on `hub_size >= 3` loops, `direct_fraction` adds a modest **`+0.013`** 5-fold CV AUROC (`0.694 → 0.708`) for predicting antibody-supported loops.
 
 ### 2. Targeted RCMC (`WT_BR1`, `chr5 + chr8`, strict 1:1 `±5 kb`) — Where 2D Callers Lead
 
-| Resolution | `loris 0.1.0` (time / F1) | `cooltools` API (time / F1) | `rusty-hiccups` (time / F1) | `Mustache 1.3.3` (time / F1) |
+| Resolution | `rusty-loops 0.1.0` (time / F1) | `cooltools` API (time / F1) | `rusty-hiccups` (time / F1) | `Mustache 1.3.3` (time / F1) |
 |---|---|---|---|---|
 | **1 kb** | `5.15 s` / **33.9%** (`P=64.2, R=23.0`) | `295.5 s` / 33.7% (`P=94.5, R=20.5`) | **`0.25 s`** / 38.6% (`P=95.0, R=24.2`) | `497.1 s` / **48.9%** (`P=75.6, R=36.1`) |
 | **500 bp** | `9.86 s` / 41.0% (`P=62.9, R=30.5`) | `859.4 s` / 44.1% (`P=94.0, R=28.8`) | **`0.67 s`** / **47.2%** (`P=93.0, R=31.6`) | — / 19.9% (`P=63.2, R=11.8`) |
 
-On Goel et al.'s manually HiGlass-curated E–P microcompartment catalog [10], `loris 0.1.0` matches `cooltools` at `1 kb` in **57× less time**, but **`Mustache 1.3.3` (`1 kb`) and `rusty-hiccups` (`500 bp`, `0.67 s`) achieve clearly higher strict 1:1 F1**. Two reasons explain the gap: (i) Goel et al. intentionally excluded cohesin-dependent loops (in `DMSO_BR1` vs `IAA_BR1` + `WT_BR2`, `42.3%` of `loris`'s non-catalog calls replicate in `WT_BR2`, roughly half vanishing in `IAA`), and (ii) variable-width `3–10 kb` microcompartment squares reward multi-scale 2D contrast (`Mustache`'s DoG pyramid at `1 kb`, though it collapses at `500 bp`).
+On Goel et al.'s manually HiGlass-curated E–P microcompartment catalog [10], `rusty-loops 0.1.0` matches `cooltools` at `1 kb` in **57× less time**, but **`Mustache 1.3.3` (`1 kb`) and `rusty-hiccups` (`500 bp`, `0.67 s`) achieve clearly higher strict 1:1 F1**. Two reasons explain the gap: (i) Goel et al. intentionally excluded cohesin-dependent loops (in `DMSO_BR1` vs `IAA_BR1` + `WT_BR2`, `42.3%` of `rusty-loops`'s non-catalog calls replicate in `WT_BR2`, roughly half vanishing in `IAA`), and (ii) variable-width `3–10 kb` microcompartment squares reward multi-scale 2D contrast (`Mustache`'s DoG pyramid at `1 kb`, though it collapses at `500 bp`).
 
 ### 3. Barriers, Stripes, $P(s)$ Scaling, and `GSE178982` Cohesin Degron
 
 - **TAD Barriers (`HFF chr2`, blind ENCODE CTCF; random background = `15.7%` at `±5 kb`, `27.2%` at `±10 kb`):**
-  - `1 kb`: `loris 0.1.0` (`12.28 s`, `1.02 GiB`, `n = 2,545`) hits **`56.8%` CTCF** (`3.6×` random) vs `cooltools insulation` (`99.27 s`, `2.99 GiB`, `n = 4,190`) at `38.1%` all / **`43.7%` matched top-`2,545`** (`+13.1 pp`, **8.1× faster**).
-  - `10 kb`: `loris 0.1.0` (`1.21 s`, `152 MiB`, `n = 658`) matches `cooltools` identically at matched top-`658` (**`82.7%` vs `82.7%`**, `3.0×` random; `82.7%` vs `81.9%` all) in **1.9× less time and 8.0× less RAM**.
+  - `1 kb`: `rusty-loops 0.1.0` (`12.28 s`, `1.02 GiB`, `n = 2,545`) hits **`56.8%` CTCF** (`3.6×` random) vs `cooltools insulation` (`99.27 s`, `2.99 GiB`, `n = 4,190`) at `38.1%` all / **`43.7%` matched top-`2,545`** (`+13.1 pp`, **8.1× faster**).
+  - `10 kb`: `rusty-loops 0.1.0` (`1.21 s`, `152 MiB`, `n = 658`) matches `cooltools` identically at matched top-`658` (**`82.7%` vs `82.7%`**, `3.0×` random; `82.7%` vs `81.9%` all) in **1.9× less time and 8.0× less RAM**.
 - **Directional 1D Stripes (`HFF chr2 10 kb`, random CTCF = `27.2%`; `chr2 1 kb`, random = `15.7%`):**
-  - `chr2 10 kb`: `loris 0.1.0` (`1.21 s`, `152 MiB`, `n = 319`) achieves **`95.6%` CTCF** (`3.5×` random) and `96.4%` (`27/28`) JASPAR strand concordance vs `Stripenn 1.1.65.22` (`51.48 s`, `9.56 GiB`, `n = 210`) at `77.6%` CTCF and `86.7%` (`13/15`) strand—**43× faster, 64× less RAM, `+18 pp` CTCF**, with comparable strand fidelity (Fisher $p = 0.28$, not significant). On `chr2 1 kb`, `loris` hits `92.4%` CTCF (`100%`, `32/32` strand). On depth-matched `GSE178982 chr1 5 kb`, `loris` (`1.42 s`, `153 MiB`) collapses `26 → 0` (`100%`) vs `Stripenn` (`104.94 s`, `18.7 GiB`, `158 → 12`, `92.4%`), noting `loris`'s `5 kb` threshold is substantially more conservative.
+  - `chr2 10 kb`: `rusty-loops 0.1.0` (`1.21 s`, `152 MiB`, `n = 319`) achieves **`95.6%` CTCF** (`3.5×` random) and `96.4%` (`27/28`) JASPAR strand concordance vs `Stripenn 1.1.65.22` (`51.48 s`, `9.56 GiB`, `n = 210`) at `77.6%` CTCF and `86.7%` (`13/15`) strand—**43× faster, 64× less RAM, `+18 pp` CTCF**, with comparable strand fidelity (Fisher $p = 0.28$, not significant). On `chr2 1 kb`, `rusty-loops` hits `92.4%` CTCF (`100%`, `32/32` strand). On depth-matched `GSE178982 chr1 5 kb`, `rusty-loops` (`1.42 s`, `153 MiB`) collapses `26 → 0` (`100%`) vs `Stripenn` (`104.94 s`, `18.7 GiB`, `158 → 12`, `92.4%`), noting `rusty-loops`'s `5 kb` threshold is substantially more conservative.
 - **$P(s)$ Scaling (`--scaling-out`):** Agrees within `3–11%` of `cooltools expected-cis` across HFF `1 kb`/`10 kb`, `RAD21-UT`, `WAPL-UT`, and `WAPL-AID`, while cleanly flagging `RAD21-AID` as having no cohesin shoulder (`0 bp`, `shoulder = false`).
 - **Cohesin-Loss Prediction on Depth-Matched `GSE178982 2 kb` (`chr1–19`, `n = 7,524`, `1,225` persistent in `RAD21-AID`):** Controlling for loop distance and statistical strength in 5-fold CV logistic regression, adding `extrusion_fraction` ($\pi_{\mathrm{ext}}$) lifts CV AUROC from **`0.711 → 0.786` (`+0.075`)** overall—and improves every distance stratum (`<100 kb`: `0.738 → 0.783`, `100–500 kb`: `0.695 → 0.770`, `500 kb–2 Mb`: `0.772 → 0.783`; raw AUROC `0.758`).
-- **Null Calibration & Sanity Checks:** Across 5 simulated zero-loop NB null regimes at `1 kb` and `5 kb` (independent, `3×3` and `5×5` spatially correlated latent fields, plus an unmodeled `1.4×` 2D sub-TAD patch), `loris 0.1.0` emits **`0` false positives across `40,817` tested `M_eff` cells** (`FPR = 0.0000`). On our small synthetic 3D Langevin polymer sanity check (`examples/polymer3d_bench.rs`, 9 planted loops + 1 designed bystander triangle), it hits `0` pure-null FPs, `9/9` recall with `3` FPs, `0/3` spikes, and cleanly separates the bystander triangle (`1.00 / 1.00 / 0.00`).
+- **Null Calibration & Sanity Checks:** Across 5 simulated zero-loop NB null regimes at `1 kb` and `5 kb` (independent, `3×3` and `5×5` spatially correlated latent fields, plus an unmodeled `1.4×` 2D sub-TAD patch), `rusty-loops 0.1.0` emits **`0` false positives across `40,817` tested `M_eff` cells** (`FPR = 0.0000`). On our small synthetic 3D Langevin polymer sanity check (`examples/polymer3d_bench.rs`, 9 planted loops + 1 designed bystander triangle), it hits `0` pure-null FPs, `9/9` recall with `3` FPs, `0/3` spikes, and cleanly separates the bystander triangle (`1.00 / 1.00 / 0.00`).
 
 ### 4. Held-Out Unseen Loci: RCMC *Sox2* (`chr3`), *Nanog* (`chr6`), and *Fbn2* (`chr18`)
 
-To test generalization without any parameter tuning, we ran frozen `loris 0.1.0` and `rusty-hiccups` on the **three RCMC capture chromosomes never touched during development** across `WT_BR1`, `WT_BR2`, `DMSO_BR1`, and `IAA_BR1`:
+To test generalization without any parameter tuning, we ran frozen `rusty-loops 0.1.0` and `rusty-hiccups` on the **three RCMC capture chromosomes never touched during development** across `WT_BR1`, `WT_BR2`, `DMSO_BR1`, and `IAA_BR1`:
 
 - **Biological replicate reproducibility (`WT_BR1` → `WT_BR2`, strict 1:1 `±5 kb`):**
-  - At **`1 kb`**, `loris` calls `295` loops vs `48` for `rusty-hiccups` (overall 1:1 P `51.5%` vs `66.7%`). At **matched top-`48`**, `loris` hits **`91.7%` (`44/48`)** vs `rusty-hiccups` **`66.7%` (`32/48`, `+25.0 pp`)**.
-  - At **`500 bp`**, `loris` calls `346` loops vs `55` (overall P `60.7%` vs `58.2%`). At **matched top-`55`**, `loris` hits **`90.9%` (`50/55`)** vs `rusty-hiccups` **`58.2%` (`32/55`, `+32.7 pp`)**.
-- **Cohesin-independent persistence (`DMSO_BR1` → `IAA_BR1`):** `loris` recovers **`150` (`1 kb`) and `189` (`500 bp`) persistent loops** (`49–52%` persistence) vs `36` and `35` for `rusty-hiccups` (~5× more persistent E–P loops).
+  - At **`1 kb`**, `rusty-loops` calls `295` loops vs `48` for `rusty-hiccups` (overall 1:1 P `51.5%` vs `66.7%`). At **matched top-`48`**, `rusty-loops` hits **`91.7%` (`44/48`)** vs `rusty-hiccups` **`66.7%` (`32/48`, `+25.0 pp`)**.
+  - At **`500 bp`**, `rusty-loops` calls `346` loops vs `55` (overall P `60.7%` vs `58.2%`). At **matched top-`55`**, `rusty-loops` hits **`90.9%` (`50/55`)** vs `rusty-hiccups` **`58.2%` (`32/55`, `+32.7 pp`)**.
+- **Cohesin-independent persistence (`DMSO_BR1` → `IAA_BR1`):** `rusty-loops` recovers **`150` (`1 kb`) and `189` (`500 bp`) persistent loops** (`49–52%` persistence) vs `36` and `35` for `rusty-hiccups` (~5× more persistent E–P loops).
 - **Important held-out limitation discovered:** On these `< 2 Mb` capture-only windows, raw $\pi_{\mathrm{ext}}$ AUROC for predicting `DMSO → IAA` loss drops to **`0.48`** (only `+0.009–0.013` above `dist + lrt` CV: `0.755 → 0.764` at `1 kb`, `0.681 → 0.694` at `500 bp`), and *Fbn2* `abs_loop_prob` reads `1.12%` at `500 bp` (`0.40%` at `1 kb`, below Gabriele et al.'s `~3–6%` live-cell estimate [13]). Both degradations have a clear physical cause: $\pi_{\mathrm{ext}}$ relies on whole-chromosome TAD boundaries and `±150 kb` flanking arms that truncate at capture boundaries, and local capture depth inflates $Z_{1\text{kb}}$ relative to a whole-chromosome baseline.
 
 ---
 
 ## Biophysical vs. Image-Processing Contributions (`2×2×2` Factorial Ablation)
 
-To separate what the polymer-inspired 1D/OMP components contribute versus the local 2D pedestal in `loris 0.1.0`, we ran a full `2×2×2` factorial crossing **`1D` (Model1D barriers + stripes)**, **`OMP` (multi-tether Rouse PSF)**, and **`2D` (post-OMP Donut+LL pedestal)** (full 10-row table in [README.md](README.md)):
+To separate what the polymer-inspired 1D/OMP components contribute versus the local 2D pedestal in `rusty-loops 0.1.0`, we ran a full `2×2×2` factorial crossing **`1D` (Model1D barriers + stripes)**, **`OMP` (multi-tether Rouse PSF)**, and **`2D` (post-OMP Donut+LL pedestal)** (full 10-row table in [README.md](README.md)):
 
 ![Biophysical vs. Image-Processing 2x2x2 Factorial Ablation](docs/figures/fig5_bio_vs_img_ablation.png)
 
@@ -136,7 +136,7 @@ To separate what the polymer-inspired 1D/OMP components contribute versus the lo
 | `P(s) + OMP` *(neither 1D nor 2D)* | `40.7%` (`29.2` / `67.1`) | `68.3%` | `47.0%` (`61.6`) | `50.5%` (`61.0`) | `13,818` / `1,910` |
 | **`OMP + 2D Img`** *(no 1D null)* | `45.7%` (`36.7` / `60.4`) | `69.3%` | `46.9%` (`65.5`) | `49.9%` (`62.9`) | `9,748` / `1,626` |
 | **`1D + OMP`** *(pure bio, no 2D)* | `48.2%` (`40.2` / `60.1`) | `71.2%` | **`48.6%`** (`63.0`) | **`51.8%`** (`64.5`) | `9,998` / `1,823` |
-| **Full `loris 0.1.0`** *(mixed)* | **`50.1%`** (**`47.1`** / `53.6`) | **`71.3%`** | `48.1%` (**`66.5`**) | `51.7%` (**`68.0`**) | **`7,524`** / **`1,572`** |
+| **Full `rusty-loops 0.1.0`** *(mixed)* | **`50.1%`** (**`47.1`** / `53.6`) | **`71.3%`** | `48.1%` (**`66.5`**) | `51.7%` (**`68.0`**) | **`7,524`** / **`1,572`** |
 
 *(Many-to-one development F1 shown here for direct comparison with the `0.0.1` ablation panel; in Figure 5 Panel C, `Pure Biophysical` shows `0.1.0 (1D+OMP, no 2D)` for loops and `Model1D` L1 $\tau/\gamma_\pm$ for barriers and stripes.)*
 
@@ -149,7 +149,7 @@ To separate what the polymer-inspired 1D/OMP components contribute versus the lo
 ## Honest Limitations & Practical Takeaway
 
 - **Use `rusty-hiccups`** if you want a fast, conservative 4-kernel HiCCUPS caller at `500 bp – 10 kb` or highest raw precision on targeted RCMC microcompartments.
-- **Use `loris 0.1.0`** if you want top-ranked `1 kb` Micro-C loops (`51.7%` matched-$K$ precision on independent non-Micro-C truth; `91%` matched-$K$ reproducibility on unseen RCMC loci), strong `1 kb`/`10 kb` TAD barriers, fast directional stripes, $P(s)$ loop-scale tracking, and whole-chromosome cohesin-dependence scores in one deterministic CPU pass.
+- **Use `rusty-loops 0.1.0`** if you want top-ranked `1 kb` Micro-C loops (`51.7%` matched-$K$ precision on independent non-Micro-C truth; `91%` matched-$K$ reproducibility on unseen RCMC loci), strong `1 kb`/`10 kb` TAD barriers, fast directional stripes, $P(s)$ loop-scale tracking, and whole-chromosome cohesin-dependence scores in one deterministic CPU pass.
 - **Open gaps for a future `v0.2`:** multi-resolution `1+2+5+10 kb` pooling to recover long-range `>250 kb` loops, variable-radius PSFs for broad `3–10 kb` RCMC squares, capture-aware normalization for `< 2 Mb` $\pi_{\mathrm{ext}}$ / `abs_loop_prob`, and breakpoint-stitching neo-loop callers (`EagleC` / `NeoLoopFinder`) for cancer rearrangements.
 
 ```bash

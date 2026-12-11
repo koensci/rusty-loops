@@ -9,6 +9,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/koensci/rusty-loops"
 authors = ["rusty-loops contributors"]
 description = "Pure-Rust biophysical deconvolution of ultra-high-resolution chromatin loops, stripes, barriers, and microcompartments"
 keywords = ["bioinformatics", "genomics", "micro-c", "hic", "chromatin-loops"]

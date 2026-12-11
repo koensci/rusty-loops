@@ -3,6 +3,7 @@ name = "rusty-loops-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 authors.workspace = true
 description = "Core pure-Rust biophysical deconvolution engine for chromatin loops, stripes, barriers, and microcompartments"
 keywords.workspace = true

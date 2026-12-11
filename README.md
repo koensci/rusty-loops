@@ -1,8 +1,6 @@
-# loris (`rusty-loops`, `v0.1.0` Experimental Proof-of-Concept)
+# rusty-loops (`v0.1.0` Experimental Proof-of-Concept)
 
 Pure-Rust, CPU-only, bit-deterministic **structured Negative-Binomial + sparse OMP deconvolution + local-2D guard engine** for high-resolution chromatin **loops, directional extrusion stripes, TAD insulation barriers, global $P(s)$ loop scale, fixed-radius loop excess, and effective-equilibrium hub annotations** (500 bp – 10 kb Micro-C, RCMC, and deep Hi-C).
-
-*(The project is named `loris`; the Cargo workspace and CLI binary keep the internal name `rusty-loops`.)*
 
 See [BLOGPOST.md](BLOGPOST.md) for the narrative write-up, schematics (`docs/figures/`), references, and caveats. Archived `v0.0.1` deep-dive tables live in [docs/BENCHMARKS_v001.md](docs/BENCHMARKS_v001.md); design history lives in [PROPOSAL.md](PROPOSAL.md), [PROPOSAL_V4.md](PROPOSAL_V4.md), and [PLAN_V4_1_REMEDIATION.md](PLAN_V4_1_REMEDIATION.md).
 
@@ -58,25 +56,25 @@ cargo run --release --example polymer3d_bench
 
 ### 1. Whole-Chromosome 4DN HFFc6 `1 kb` (`chr2+chr17`, `±5 kb`, strict 1:1)
 - **Independent non-Micro-C truth (`Ortho>=2`, $\ge 2$ non-Micro-C assays, $N = 4{,}707$):**
-  - **Matched top-`3,419` precision:** **`loris 0.1.0` `51.7%`** (**#1**, `+4.3` to `+6.4 pp` above all competitors) vs `Mustache 1.3.3` `47.4%`, `rusty-hiccups` `46.7%`, `cooltools` API `45.3%`.
-  - **Default-threshold 1:1 F1:** `loris 0.1.0` `37.4%` (`P=27.8, R=57.2`, `n=9,684`, **`17.1 s`**, `1.16 GiB`) vs `Mustache pt<0.05` `39.4%` (`1,838.8 s`, `6.98 GiB`, **108× slower**), `rusty-hiccups` `39.1%` (`3.14 s`, `1.56 GiB`), `cooltools` API `38.1%` (`363.3 s`, `3.53 GiB`, **21× slower**).
-- **4DN `Multi>=2` ($N = 8{,}154$, includes HFF Micro-C calls):** `loris 0.1.0` **`46.3%`** (`P=42.7, R=50.7`, top-`3,419` P **`69.6%`**) vs `rusty-hiccups` `39.7%` (`67.0%`), `cooltools` `38.4%` (`65.0%`), `Mustache` `37.5%` (`62.9%`). `hub_size >= 3` CV AUROC: `0.694 → 0.708` (`+0.013`).
+  - **Matched top-`3,419` precision:** **`rusty-loops 0.1.0` `51.7%`** (**#1**, `+4.3` to `+6.4 pp` above all competitors) vs `Mustache 1.3.3` `47.4%`, `rusty-hiccups` `46.7%`, `cooltools` API `45.3%`.
+  - **Default-threshold 1:1 F1:** `rusty-loops 0.1.0` `37.4%` (`P=27.8, R=57.2`, `n=9,684`, **`17.1 s`**, `1.16 GiB`) vs `Mustache pt<0.05` `39.4%` (`1,838.8 s`, `6.98 GiB`, **108× slower**), `rusty-hiccups` `39.1%` (`3.14 s`, `1.56 GiB`), `cooltools` API `38.1%` (`363.3 s`, `3.53 GiB`, **21× slower**).
+- **4DN `Multi>=2` ($N = 8{,}154$, includes HFF Micro-C calls):** `rusty-loops 0.1.0` **`46.3%`** (`P=42.7, R=50.7`, top-`3,419` P **`69.6%`**) vs `rusty-hiccups` `39.7%` (`67.0%`), `cooltools` `38.4%` (`65.0%`), `Mustache` `37.5%` (`62.9%`). `hub_size >= 3` CV AUROC: `0.694 → 0.708` (`+0.013`).
 
 ### 2. Targeted RCMC (`WT_BR1`, `chr5+chr8` dev & `chr3,6,18` held-out unseen loci)
 - **Development loci (`chr5+chr8`, strict 1:1 `±5 kb`):**
-  - `1 kb`: `loris 0.1.0` **`5.15 s`** / `156 MiB` (`33.9%` F1, `P=64.2, R=23.0`) vs `cooltools` `295.5 s` (`33.7%`), `rusty-hiccups` `0.25 s` (`38.6%`), `Mustache 1.3.3` `497.1 s` (`48.9%`).
-  - `500 bp`: `loris 0.1.0` **`9.86 s`** / `246 MiB` (`41.0%` F1, `P=62.9, R=30.5`) vs `cooltools` `859.4 s` (`44.1%`), `rusty-hiccups` `0.67 s` (`47.2%`), `Mustache` (`19.9%`).
+  - `1 kb`: `rusty-loops 0.1.0` **`5.15 s`** / `156 MiB` (`33.9%` F1, `P=64.2, R=23.0`) vs `cooltools` `295.5 s` (`33.7%`), `rusty-hiccups` `0.25 s` (`38.6%`), `Mustache 1.3.3` `497.1 s` (`48.9%`).
+  - `500 bp`: `rusty-loops 0.1.0` **`9.86 s`** / `246 MiB` (`41.0%` F1, `P=62.9, R=30.5`) vs `cooltools` `859.4 s` (`44.1%`), `rusty-hiccups` `0.67 s` (`47.2%`), `Mustache` (`19.9%`).
 - **Held-out unseen loci (`chr3` *Sox2*, `chr6` *Nanog*, `chr18` *Fbn2*, frozen defaults):**
-  - `WT_BR1 → WT_BR2` strict 1:1 `±5 kb` matched-$K$ reproducibility: **`1 kb` (`K=48`): `loris 91.7%` vs `rusty-hiccups 66.7%` (`+25.0 pp`)**; **`500 bp` (`K=55`): `loris 90.9%` vs `rusty-hiccups 58.2%` (`+32.7 pp`)**.
-  - `DMSO_BR1 → IAA_BR1` persistent loops: `loris` recovers `150` (`1 kb`) and `189` (`500 bp`) persistent calls vs `36` and `35` for `rusty-hiccups`. *(On `< 2 Mb` capture-only windows, raw $\pi_{\mathrm{ext}}$ degrades to `0.48` because flanking TAD boundaries truncate at capture edges.)*
+  - `WT_BR1 → WT_BR2` strict 1:1 `±5 kb` matched-$K$ reproducibility: **`1 kb` (`K=48`): `rusty-loops 91.7%` vs `rusty-hiccups 66.7%` (`+25.0 pp`)**; **`500 bp` (`K=55`): `rusty-loops 90.9%` vs `rusty-hiccups 58.2%` (`+32.7 pp`)**.
+  - `DMSO_BR1 → IAA_BR1` persistent loops: `rusty-loops` recovers `150` (`1 kb`) and `189` (`500 bp`) persistent calls vs `36` and `35` for `rusty-hiccups`. *(On `< 2 Mb` capture-only windows, raw $\pi_{\mathrm{ext}}$ degrades to `0.48` because flanking TAD boundaries truncate at capture edges.)*
 
 ### 3. Barriers, Stripes, `GSE178982` Controlled CV, Null Calibration, & `2×2×2` Factorial
 - **Barriers (`HFF chr2`, random CTCF = `15.7%` at `±5 kb`, `27.2%` at `±10 kb`):** `1 kb` **`56.8%`** vs `cooltools` `43.7%` top-`2,545` / `38.1%` all (`12.28 s` vs `99.27 s`, **8.1× faster**); `10 kb` **`82.7%`** vs `cooltools` `82.7%` top-`658` / `81.9%` all (`1.21 s` vs `2.31 s`).
-- **Stripes (`HFF chr2 10 kb`, random CTCF = `27.2%`):** `loris 0.1.0` **`95.6%` CTCF**, `96.4%` (`27/28`) strand (`1.21 s`, `152 MiB`, `n=319`) vs `Stripenn` `77.6%` CTCF, `86.7%` (`13/15`, Fisher $p = 0.28$) strand (`51.48 s`, `9.56 GiB`, `n=210`, **43× faster, 64× less RAM**). `GSE chr1 5 kb`: `loris` `26 → 0` (`1.42 s`, `153 MiB`) vs `Stripenn` `158 → 12` (`104.94 s`, `18.7 GiB`).
+- **Stripes (`HFF chr2 10 kb`, random CTCF = `27.2%`):** `rusty-loops 0.1.0` **`95.6%` CTCF**, `96.4%` (`27/28`) strand (`1.21 s`, `152 MiB`, `n=319`) vs `Stripenn` `77.6%` CTCF, `86.7%` (`13/15`, Fisher $p = 0.28$) strand (`51.48 s`, `9.56 GiB`, `n=210`, **43× faster, 64× less RAM**). `GSE chr1 5 kb`: `rusty-loops` `26 → 0` (`1.42 s`, `153 MiB`) vs `Stripenn` `158 → 12` (`104.94 s`, `18.7 GiB`).
 - **Depth-matched `GSE178982 2 kb` (`chr1–19`, `n=7,524`, `1,225` persistent):** 5-fold CV predicting cohesin loss controlling for `dist + lrt` lifts AUROC **`0.711 → 0.786` (`+0.075`)** (`<100 kb`: `+0.045`, `100–500 kb`: `+0.075`, `500 kb–2 Mb`: `+0.011`; raw `0.758`).
 - **Empirical null calibration:** `0` FPs across `40,817` tested cells over 5 zero-loop correlated-NB null regimes (`1 kb` & `5 kb`, `3×3` & `5×5` spatial correlation, plus `1.4×` unmodeled 2D patch); `0` pure-null FPs and `9/9` TP / `3` FP on `polymer3d_bench`.
 
-#### Full `2×2×2` Factorial Ablation (`loris 0.1.0`, development set, many-to-one)
+#### Full `2×2×2` Factorial Ablation (`rusty-loops 0.1.0`, development set, many-to-one)
 
 | Variant (`1D`, `OMP`, `2D`) | HFF `1 kb` `Multi>=2` F1 (P / R) | HFF `AnyAb` F1 | HFF Top-`3,419` P* | RCMC `1 kb` `±5 kb` F1 (P) | RCMC `500 bp` `±5 kb` F1 (P) | `GSE 2 kb` UT / AID |
 |---|---:|---:|---:|---:|---:|---:|
@@ -87,7 +85,7 @@ cargo run --release --example polymer3d_bench
 | `P(s) + OMP` `(0,1,0)` | `40.7%` (`29.2` / `67.1`) | `30.6%` | `68.3%` | `47.0%` (`61.6`) | `50.5%` (`61.0`) | `13,818` / `1,910` |
 | `OMP + 2D Img` `(0,1,1)` | `45.7%` (`36.7` / `60.4`) | `32.7%` | `69.3%` | `46.9%` (`65.5`) | `49.9%` (`62.9`) | `9,748` / `1,626` |
 | `1D + OMP` (Pure Bio) `(1,1,0)` | `48.2%` (`40.2` / `60.1`) | `34.6%` | `71.2%` | **`48.6%`** (`63.0`) | **`51.8%`** (`64.5`) | `9,998` / `1,823` |
-| **Full `loris 0.1.0` `(1,1,1)`** | **`50.1%`** (**`47.1`** / `53.6`) | **`34.6%`** | **`71.3%`** | `48.1%` (**`66.5`**) | `51.7%` (**`68.0`**) | **`7,524`** / **`1,572`** |
+| **Full `rusty-loops 0.1.0` `(1,1,1)`** | **`50.1%`** (**`47.1`** / `53.6`) | **`34.6%`** | **`71.3%`** | `48.1%` (**`66.5`**) | `51.7%` (**`68.0`**) | **`7,524`** / **`1,572`** |
 | `0.1.0 w/o 1D barriers` | `46.0%` (`38.2` / `57.8`) | `32.7%` | `68.3%` | `45.5%` (`63.1`) | `48.7%` (`62.0`) | `9,757` / `1,622` |
 | `0.1.0 w/o 1D stripes` | `50.1%` (`46.9` / `53.8`) | `34.7%` | `71.4%` | `49.2%` (`68.9`) | `52.4%` (`69.1`) | `7,834` / `1,575` |
 

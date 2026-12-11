@@ -38,7 +38,7 @@ All `GSE178982` comparisons below are **strictly depth-matched** via exact binom
 | **Orthogonal CTCF ChIA-PET** | P=`27.1%` R=`74.4%` F1=`0.398` | P=`44.8%` R=`49.8%` F1=`0.472` | P=`53.9%` R=`54.2%` F1=`0.541` | P=`44.8%` R=`49.8%` F1=`0.472` |
 | **Any Orthogonal Antibody** | P=`48.2%` R=`39.9%` F1=`0.436` | P=`71.8%` R=`20.5%` F1=`0.319` | P=`71.0%` R=`18.5%` F1=`0.293` | P=`71.8%` R=`20.5%` F1=`0.319` |
 
-- At `10 kb` (`chr2+chr17`): `rusty-hiccups` outperforms `loris` (`4DN Multi >= 2` F1 = `0.512` vs `0.274`).
+- At `10 kb` (`chr2+chr17`): `rusty-hiccups` outperforms `rusty-loops` (`4DN Multi >= 2` F1 = `0.512` vs `0.274`).
 - Whole-genome `1 kb` scaling (ENCODE A673, 24 chroms, `1.68B` contacts, `--max-dist 2000000`): `159.6 s` wall time (`chr1` in `12.5 s`), `1.43 GB` peak footprint (`2.01 GB` max RSS).
 
 ### 3. `polymer3d_bench` `v0.0.1` Baseline (`1,600` Independent Cells/Condition)
