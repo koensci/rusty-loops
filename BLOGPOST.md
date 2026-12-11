@@ -197,6 +197,32 @@ In **`loris 0.1.0`**, we turned those exact findings into a **mixed model**—an
 | **Depth-matched `GSE178982` `2 kb` $\pi_{\mathrm{ext}}$ AUROC** | `0.7139` | **`0.7576`** | **`+0.0437` AUROC** (`0%` zero-tie mass) |
 | **3D Langevin Polymer (`polymer3d_bench`)** | Pure-null FPR `0.0000`, `9/9` TP, `11` FP (`F1=0.62`) | **Pure-null FPR `0.0000`, `9/9` TP, `3` FP (`F1=0.86`)** | **73% fewer FPs**, `0/3` spikes, **`pi_ext` `1.00` vs `0.05`**, perfect bystander inversion |
 
+### Biophysical vs. Image-Processing Contributions (`2×2×2` Factorial Ablation on `loris 0.1.0`)
+
+Because `loris 0.1.0` combines biophysical modeling with a local 2D image-processing pedestal, a fair question is **which side actually drives performance—and whether the 2D Donut+LL pedestal makes the 1D biophysical null redundant.** Crossing all 8 combinations of **`1D` (Biophysical `Model1D` barriers + stripes)**, **`OMP` (Biophysical multi-tether Rouse-PSF deconvolution)**, and **`2D` (Image-processing post-OMP Donut+LL pedestal)** gives a clean answer:
+
+![Biophysical vs. Image-Processing 2x2x2 Factorial Ablation](docs/figures/fig5_bio_vs_img_ablation.png)
+
+| Variant (`1D`, `OMP`, `2D`) | HFF `1 kb` `Multi>=2` F1 (P / R) | HFF `AnyAb` F1 | HFF Top-`3,419` P | RCMC `1 kb` `±5 kb` F1 (P) | RCMC `500 bp` `±5 kb` F1 (P) | `GSE 2 kb` UT / AID | `GSE` $\pi_{\mathrm{ext}}$ AUROC |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `P(s)` only `(0,0,0)` | `28.41%` (`63.8` / `18.3`) | `16.39%` | `63.8%` | `7.92%` (`100.0`) | `11.54%` (`93.9`) | `4,480` / `723` | `0.7797` |
+| `+ 2D Img only` `(0,0,1)` | `24.29%` (`68.7` / `14.8`) | `13.63%` | `68.7%` | `7.58%` (`100.0`) | `10.89%` (`93.3`) | `3,232` / `605` | `0.7859` |
+| `+ 1D Bio only` `(1,0,0)` | `33.85%` (`65.7` / `22.8`) | `19.63%` | `65.7%` | `10.02%` (`86.8`) | `11.04%` (`91.8`) | `4,374` / `725` | `0.7698` |
+| `1D + 2D (no OMP)` `(1,0,1)` | `29.27%` (`69.6` / `18.5`) | `16.87%` | `69.6%` | `9.06%` (`90.6`) | `10.71%` (`91.5`) | `3,008` / `609` | `0.7798` |
+| `P(s) + OMP` `(0,1,0)` | `40.72%` (`29.2` / `67.1`) | `30.57%` | `68.3%` | `47.04%` (`61.6`) | `50.53%` (`61.0`) | `13,818` / `1,910` | `0.7236` |
+| **`OMP + 2D Img` `(0,1,1)`** | `45.70%` (`36.7` / `60.4`) | `32.69%` | `69.3%` | `46.86%` (`65.5`) | `49.85%` (`62.9`) | `9,748` / `1,626` | `0.7471` |
+| **`1D + OMP` (Pure Bio) `(1,1,0)`** | **`48.21%`** (`40.2` / `60.1`) | **`34.59%`** | **`71.2%`** | **`48.55%`** (`63.0`) | **`51.82%`** (`64.5`) | `9,998` / `1,823` | `0.7373` |
+| **Full `loris 0.1.0` `(1,1,1)`** | **`50.11%`** (**`47.1`** / `53.6`) | **`34.64%`** | **`71.3%`** | `48.10%` (**`66.5`**) | `51.67%` (**`68.0`**) | **`7,524`** / **`1,572`** | **`0.7576`** |
+| `0.1.0 w/o 1D barriers` | `46.00%` (`38.2` / `57.8`) | `32.73%` | `68.3%` | `45.49%` (`63.1`) | `48.70%` (`62.0`) | `9,757` / `1,622` | `0.7488` |
+| `0.1.0 w/o 1D stripes` | `50.10%` (`46.9` / `53.8`) | `34.68%` | `71.4%` | `49.18%` (`68.9`) | `52.41%` (`69.1`) | `7,834` / `1,575` | `0.7554` |
+
+Four takeaways stand out:
+
+1. **Biophysics carries most of F1 and top-K ranking:** Iterative Rouse-PSF `OMP` is the #1 driver (`+20.8 pp` LOO on HFF `1 kb`, `+39–41 pp` on RCMC) and exhibits a **`+6.5 pp` `OMP × 2D` synergy** on HFF `1 kb`—without OMP subtracting neighboring Rouse halos first, the 2D Donut+LL pedestal actually *hurts* F1 (`28.4% → 24.3%`). Head-to-head on top of `P(s)+OMP`, the biophysical `1D` null (`48.21%` HFF F1, `71.2%` top-`3,419` P, `48.55%`/`51.82%` RCMC) beats the `2D` image pedestal (`45.70%`, `69.3%`, `46.86%`/`49.85%`) on every dataset.
+2. **The 2D pedestal does not make 1D TAD barriers redundant:** Even with both `OMP` and `2D` active, removing `1D` still drops HFF `1 kb` `Multi>=2` F1 by **`-4.41 pp`** (precision **`-10.3 pp`**), `AnyAb` F1 by **`-1.95 pp`**, top-`3,419` precision by **`-2.0 pp`**, RCMC `500 bp` F1 by **`-1.82 pp`** (`-3.0 pp` for `no_barriers`), and inflates `GSE178982 RAD21-UT` calls by **`+2,224` (`+30%`)** while `RAD21-AID` barely moves (`+54`). About **60%** of the 1D TAD-barrier F1 gain (`+4.41` of `+7.49 pp`) is orthogonal to the 2D Donut+LL pedestal.
+3. **The 2D pedestal's unique contribution is local-patch precision cleanup:** On top of `1D + OMP`, adding `2D` boosts HFF `1 kb` precision by **`+6.8 pp`** (`+1.90 pp` F1, pruning `3,263` calls), lifts RCMC precision **`+3.5 pp`** at both `1 kb` and `500 bp`, cuts `2,474` residual `GSE` UT calls, and adds `+0.020` to `GSE` $\pi_{\mathrm{ext}}$ AUROC (`0.7373 → 0.7576`)—while adding essentially zero to top-`3,419` ranking (`71.2% → 71.3%`) or `AnyAb` F1 (`34.59% → 34.64%`). Across the full `0.0.1 → 0.1.0` HFF F1 jump (`+4.49 pp`), **`+2.59 pp` (58%)** came from `0.1.0`'s biophysical/statistical upgrades (`TauProfile` + stripe fix) and **`+1.90 pp` (42%)** from the 2D pedestal.
+4. **The same Biophysics × Image-Processing synergy repeats for barriers and stripes (Panel C):** On HFF `chr2`, pure biophysical `Model1D` `tau` (`38.4%`) and pure 2D diamond `cooltools insulation` (`38.1%`) tie at `1 kb`, whereas combining the 2D diamond with biophysical `poly_rate` normalization reaches **`56.8%`** (`+18.4 pp`). Likewise, `10 kb` stripes jump from `67.6%` (pure 1D L1 `rho`) and `77.6%` (pure 2D `Stripenn`) to **`95.6%`** (`96.4%` strand) when combining 1D L1 `rho` with 2D halo dilation and transverse ridge contrast.
+
 ---
 
 ## Honest Caveats & What We'd Build Next

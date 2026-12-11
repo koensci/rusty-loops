@@ -2,7 +2,7 @@
 
 Pure-Rust, CPU-only, bit-deterministic **mixed biophysical + local-2D deconvolution engine** for ultra-high-resolution chromatin **loops, directional extrusion stripes, barrier impedances, cohesin processivity ($\lambda$), global $P(s)$ loop scale, AbLE looping probabilities, and enhancer–promoter microcompartments** (500 bp – 10 kb Micro-C, RCMC, and deep Hi-C).
 
-See [BLOGPOST.md](BLOGPOST.md) for the full write-up, explanatory schematics (`docs/figures/`), standard-tool benchmarks (`cooltools`, `Mustache 1.3.3`, `Stripenn 1.1.65.22`, `rusty-hiccups`), 9-variant ablation study, and the `0.0.1 → 0.1.0` mixed-model upgrade. Design history lives in [PROPOSAL.md](PROPOSAL.md), [PROPOSAL_V4.md](PROPOSAL_V4.md), and [PLAN_V4_1_REMEDIATION.md](PLAN_V4_1_REMEDIATION.md).
+See [BLOGPOST.md](BLOGPOST.md) for the full write-up, explanatory schematics (`docs/figures/`), standard-tool benchmarks (`cooltools`, `Mustache 1.3.3`, `Stripenn 1.1.65.22`, `rusty-hiccups`), 9-variant `0.0.1` ablation study, `2×2×2` biophysical vs. image-processing factorial ablation on `0.1.0`, and the `0.0.1 → 0.1.0` mixed-model upgrade. Design history lives in [PROPOSAL.md](PROPOSAL.md), [PROPOSAL_V4.md](PROPOSAL_V4.md), and [PLAN_V4_1_REMEDIATION.md](PLAN_V4_1_REMEDIATION.md).
 
 ## Quick Start
 
