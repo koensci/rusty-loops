@@ -247,24 +247,55 @@ impl Model1D {
     /// using symmetric `±10 kb` barrier windows and `±5 kb` L1 directional stripe windows.
     #[inline]
     pub fn extrusion_corner_features(&self, a: usize, b: usize) -> (f64, f64) {
+        let (x_bb, x_sb, _) = self.extrusion_corner_features_full(a, b);
+        (x_bb, x_sb)
+    }
+
+    /// Extended 1D extrusion-corner basis features `(x_bb, x_sb, x_bar_tot)` where `x_bar_tot`
+    /// captures unpolarized / geometric-mean barrier presence `sqrt(p_a_tot * p_b_tot)` across
+    /// both anchors (preventing false zeroing when polarity is noisy on sparse 2 kb maps).
+    #[inline]
+    pub fn extrusion_corner_features_full(&self, a: usize, b: usize) -> (f64, f64, f64) {
         if b <= a || b >= self.n_bins {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         let res = self.resolution.max(1);
         let d_bins = b - a;
-        // Symmetric physical `±10 kb` barrier window (capped to `< d / 3` so short loops stay crisp).
+        // Symmetric physical `±10 kb` edge window centered on bin `a` (edges `[a-w..a+w)`) and bin `b`,
+        // clamped to prevent overlap across short `d_bins == 2` loops and safely bounded to `n_edges`.
+        let n_edges = self.tau_left.len().min(self.tau_right.len());
         let w_bar = ((10_000u64 / res) as usize)
             .clamp(1, 15)
-            .min((d_bins / 3).max(1));
-        let la_lo = a.saturating_sub(w_bar);
-        let la_hi = (a + w_bar + 1).min(self.tau_left.len());
-        let tau_a_l: f64 = self.tau_left[la_lo..la_hi].iter().sum();
-        let rb_lo = b.saturating_sub(w_bar);
-        let rb_hi = (b + w_bar + 1).min(self.tau_right.len());
-        let tau_b_r: f64 = self.tau_right[rb_lo..rb_hi].iter().sum();
+            .min((d_bins / 2).max(1));
+        let la_lo = a.saturating_sub(w_bar).min(n_edges);
+        let la_hi = (a + w_bar).min(n_edges);
+        let rb_lo = b.saturating_sub(w_bar).max(la_hi).min(n_edges);
+        let rb_hi = (b + w_bar).min(n_edges);
+        let tau_a_l: f64 = if la_lo < la_hi {
+            self.tau_left[la_lo..la_hi].iter().sum()
+        } else {
+            0.0
+        };
+        let tau_a_tot: f64 = if la_lo < la_hi {
+            tau_a_l + self.tau_right[la_lo..la_hi].iter().sum::<f64>()
+        } else {
+            0.0
+        };
+        let tau_b_r: f64 = if rb_lo < rb_hi {
+            self.tau_right[rb_lo..rb_hi].iter().sum()
+        } else {
+            0.0
+        };
+        let tau_b_tot: f64 = if rb_lo < rb_hi {
+            self.tau_left[rb_lo..rb_hi].iter().sum::<f64>() + tau_b_r
+        } else {
+            0.0
+        };
 
         let p_a_left = 1.0 - (-tau_a_l).exp();
         let p_b_right = 1.0 - (-tau_b_r).exp();
+        let p_a_tot = 1.0 - (-tau_a_tot).exp();
+        let p_b_tot = 1.0 - (-tau_b_tot).exp();
 
         let w_st = ((5_000u64 / res) as usize)
             .clamp(1, 8)
@@ -291,7 +322,8 @@ impl Model1D {
 
         let x_bb = p_a_left * p_b_right;
         let x_sb = p_a_sr * p_b_sl + 0.4 * (p_a_sr * p_b_right + p_a_left * p_b_sl);
-        (x_bb, x_sb)
+        let x_bar_tot = (p_a_tot * p_b_tot).max(0.0).sqrt();
+        (x_bb, x_sb, x_bar_tot)
     }
 
     /// Total edge barrier vector `tau_left + tau_right`.
@@ -442,7 +474,7 @@ fn fit_single_scale(
     }
     gauge_fix_visibility(&mut m.v, &mask.valid);
 
-    // Prolongate smooth global scalars & coarse barrier/stripe hints when warm-starting fine grid.
+    // Prolongate smooth global scalars & coarse barrier hints when warm-starting fine grid.
     if let Some((cm, factor)) = coarse_init {
         m.kappa1 = cm.kappa1;
         m.eta = cm.eta;
@@ -459,20 +491,9 @@ fn fit_single_scale(
                 }
             }
         }
-        // Prolongate coarse stripes across their constituent fine bins (thinned/refined below).
-        let scale_g = 1.0 / ((factor * factor) as f64);
-        for &ci in &cm.active_right_stripes {
-            let fi = (ci * factor + factor / 2).min(n - 1);
-            if mask.valid[fi] {
-                m.gamma_right[fi] = cm.gamma_right[ci] * scale_g;
-            }
-        }
-        for &cj in &cm.active_left_stripes {
-            let fj = (cj * factor + factor / 2).min(n - 1);
-            if mask.valid[fj] {
-                m.gamma_left[fj] = cm.gamma_left[cj] * scale_g;
-            }
-        }
+        // Do NOT prolongate coarse `5 kb` stripes into fine Stage-1 Sinkhorn / Stage-2 barriers:
+        // Stage 3 (`fit_directional_stripes`) refits fine stripes from scratch, and prolongating
+        // coarse stripes into fine Stage-1/2 contaminates visibility and barrier estimates on dense loci.
         m.refresh_caches();
     }
 
@@ -1474,8 +1495,8 @@ struct FlankStats {
 }
 
 /// Shared, mathematically symmetric 1D directional stripe profiler (`(v_base, gamma)` joint LRT
-/// with locally-trimmed `>= 60%` shaft continuity above `1.15x` and top-25% focal-dot trimming so
-/// dense E-P microcompartment rows cannot fake continuous extrusion stripes).
+/// with locally-trimmed `>= 60%` shaft continuity above `1.12x` against `v_cur` and top-25% focal-dot
+/// trimming so dense E-P microcompartment rows cannot fake continuous extrusion stripes).
 #[allow(clippy::too_many_arguments)]
 fn fit_stripe_1d_profile(
     rows: &[(f64, f64, f64, f64)], // (y, bg_no_v, basis_no_v, phi)
@@ -1486,27 +1507,49 @@ fn fit_stripe_1d_profile(
     opp_m_sum: f64,
     stripe_l1_z: f64,
     cont_block_bins: usize,
+    dil_bins: usize,
 ) -> (f64, f64) {
     if rows.len() < 5 {
         return (0.0, v_cur);
     }
     // Check shaft continuity on resolution-invariant `~5 kb` blocks over the proximal intra-TAD shaft
-    // (`d <= min(2*lambda, 200 kb)`, before strong opposing barriers) AFTER locally trimming genuine
-    // multi-count focal-dot outliers (`y >= 2 && y > 2*mu0`, capped at 30% of proximal bins), and
-    // requiring `sy > 1.15 * sm` on `>= 60%` of trimmed blocks. Single-photon sparse `1 kb` counts
-    // (`y == 1`) and moderate `+40%` continuous stripe bins are never trimmed, while punctate E-P
-    // focal dots (`2x–10x`) are cleanly stripped so flat inter-dot baselines cannot fake stripes.
+    // (`d <= min(2*lambda, 300 kb)`, before strong opposing barriers) against `v_cur * bg_nv` (NEVER
+    // depressed `v_base`!), AFTER excising focal-dot outliers (`y >= 2 && y > max(2.0, 1.8*med_oe) * mu_cur && z >= 2.5`)
+    // dilated by `±dil_bins` (`±1–2 kb` halo), and requiring `sy > 1.12 * sm_cur` on `>= 60%` of remaining blocks.
     let cont_len = if n_cont_rows >= 5 {
         n_cont_rows.min(rows.len())
     } else {
         rows.len()
     };
+    let blk = cont_block_bins.max(1);
+    let mut raw_blk_oe: Vec<f64> = Vec::with_capacity(cont_len.div_ceil(blk));
+    let mut rb_s = 0usize;
+    while rb_s < cont_len {
+        let rb_e = (rb_s + blk).min(cont_len);
+        let mut sy = 0.0;
+        let mut sm = 0.0;
+        for &(y, bg_nv, _, _) in &rows[rb_s..rb_e] {
+            sy += y;
+            sm += v_cur * bg_nv;
+        }
+        if sm > 0.0 {
+            raw_blk_oe.push(sy / sm);
+        }
+        rb_s = rb_e;
+    }
+    let med_oe = if raw_blk_oe.is_empty() {
+        1.0
+    } else {
+        raw_blk_oe.sort_unstable_by(|a, b| a.total_cmp(b));
+        raw_blk_oe[raw_blk_oe.len() / 2].max(1.0)
+    };
+    let dot_fold_thr = (1.8 * med_oe).max(2.0);
     let mut cont_z: Vec<(f64, usize)> = (0..cont_len)
         .filter_map(|idx| {
             let (y, bg_nv, _, _) = rows[idx];
-            let mu0 = v_base * bg_nv;
-            let z = (y - mu0) / (mu0 + 1.0).sqrt();
-            if y >= 2.0 && y > 2.0 * mu0 && z >= 2.5 {
+            let mu_cur = v_cur * bg_nv;
+            let z = (y - mu_cur) / (mu_cur + 1.0).sqrt();
+            if y >= 2.0 && y > dot_fold_thr * mu_cur && z >= 2.5 {
                 Some((z, idx))
             } else {
                 None
@@ -1514,25 +1557,31 @@ fn fit_stripe_1d_profile(
         })
         .collect();
     cont_z.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let blk = cont_block_bins.max(1);
-    let n_blks_raw = cont_len.div_ceil(blk);
-    let mut blk_kept: Vec<usize> = (0..n_blks_raw)
-        .map(|b| ((b + 1) * blk).min(cont_len) - b * blk)
-        .collect();
-    let n_cont_trim = ((cont_len * 3) / 10).min(cont_len.saturating_sub(4));
+    let n_cont_trim = ((cont_len * 4) / 10).min(cont_len.saturating_sub(4));
     let mut cont_trimmed = vec![false; cont_len];
     let mut n_did_trim = 0usize;
     for &(_, idx) in &cont_z {
         if n_did_trim >= n_cont_trim {
             break;
         }
-        let bi = idx / blk;
-        if blk >= 2 && blk_kept[bi] <= 1 {
-            continue;
+        // Trim the focal peak `idx` first, then symmetric halo offsets `1..=dil_bins`.
+        if !cont_trimmed[idx] {
+            cont_trimmed[idx] = true;
+            n_did_trim += 1;
         }
-        cont_trimmed[idx] = true;
-        blk_kept[bi] = blk_kept[bi].saturating_sub(1);
-        n_did_trim += 1;
+        for off in 1..=dil_bins {
+            if n_did_trim >= n_cont_trim {
+                break;
+            }
+            if idx >= off && !cont_trimmed[idx - off] {
+                cont_trimmed[idx - off] = true;
+                n_did_trim += 1;
+            }
+            if n_did_trim < n_cont_trim && idx + off < cont_len && !cont_trimmed[idx + off] {
+                cont_trimmed[idx + off] = true;
+                n_did_trim += 1;
+            }
+        }
     }
 
     let mut n_blk_pos = 0usize;
@@ -1548,11 +1597,11 @@ fn fit_stripe_1d_profile(
             }
             let (y, bg_nv, _, _) = rows[idx];
             sy += y;
-            sm += v_base * bg_nv;
+            sm += v_cur * bg_nv;
         }
         if sm > 0.0 {
             n_blk_tot += 1;
-            if sy > 1.15 * sm {
+            if sy > 1.12 * sm {
                 n_blk_pos += 1;
             }
         }
@@ -1713,13 +1762,89 @@ fn fit_directional_stripes(
     }
 
     let cont_block_bins = (5_000u64 / m.resolution.max(1)).clamp(1, 25) as usize;
+    let dil_bins = (1_500u64 / m.resolution.max(1)).clamp(0, 2) as usize;
     let w_cont = ((300_000u64 / m.resolution.max(1)) as usize).clamp(ignore_d + 4, w_stripe);
+
+    // Precompute per-bin shaft O/E vectors for O(1) transverse ridge contrast: a true 1D extrusion
+    // stripe is a thin ridge elevated above parallel flanking rows `i ± [4..12 kb]`, whereas a 2D
+    // microcompartment/TAD domain edge shares elevated O/E with its adjacent domain-interior rows.
+    let w_tr_in = (4_000u64 / m.resolution.max(1)).clamp(1, 10) as usize;
+    let w_tr_out = (12_000u64 / m.resolution.max(1)).clamp(3, 25) as usize;
+    let right_oe: Vec<f64> = (0..n)
+        .map(|k| {
+            let denom = m.v[k] * right_m_sum[k];
+            if mask.valid[k] && denom > 1.0 {
+                right_y_sum[k] / denom
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let left_oe: Vec<f64> = (0..n)
+        .map(|k| {
+            let denom = m.v[k] * left_m_sum[k];
+            if mask.valid[k] && denom > 1.0 {
+                left_y_sum[k] / denom
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let passes_transverse_ridge = |oes: &[f64], center: usize| -> bool {
+        let c_val = oes[center];
+        if !c_val.is_finite() || c_val <= 1.05 {
+            return false;
+        }
+        let mut checked_any = false;
+        let mut buf: Vec<f64> = Vec::with_capacity(w_tr_out);
+        if center >= w_tr_in {
+            let lo = center.saturating_sub(w_tr_out);
+            let hi = center - w_tr_in;
+            buf.clear();
+            for &v in &oes[lo..=hi] {
+                if v.is_finite() {
+                    buf.push(v);
+                }
+            }
+            if !buf.is_empty() {
+                checked_any = true;
+                buf.sort_unstable_by(|a, b| a.total_cmp(b));
+                let med = buf[buf.len() / 2];
+                if c_val < 1.12 * med {
+                    return false;
+                }
+            }
+        }
+        if center + w_tr_in < oes.len() {
+            let lo = center + w_tr_in;
+            let hi = (center + w_tr_out).min(oes.len() - 1);
+            buf.clear();
+            for &v in &oes[lo..=hi] {
+                if v.is_finite() {
+                    buf.push(v);
+                }
+            }
+            if !buf.is_empty() {
+                checked_any = true;
+                buf.sort_unstable_by(|a, b| a.total_cmp(b));
+                let med = buf[buf.len() / 2];
+                if c_val < 1.12 * med {
+                    return false;
+                }
+            }
+        }
+        checked_any
+    };
+
     // 1. Rightward stripes `gamma_right[i]`.
     let right_res: Vec<(f64, f64)> = (0..n)
         .into_par_iter()
         .map(|i| {
             let vi_cur = m.v[i];
             if !mask.valid[i] || vi_cur <= 0.0 || i + ignore_d + 3 >= n {
+                return (0.0, vi_cur);
+            }
+            if !passes_transverse_ridge(&right_oe, i) {
                 return (0.0, vi_cur);
             }
             let left_ratio = if left_m_sum[i] > 1.0 {
@@ -1785,6 +1910,7 @@ fn fit_directional_stripes(
                 left_m_sum[i],
                 cfg.stripe_l1_z,
                 cont_block_bins,
+                dil_bins,
             )
         })
         .collect();
@@ -1796,6 +1922,9 @@ fn fit_directional_stripes(
         .map(|j| {
             let vj_cur = m.v[j];
             if !mask.valid[j] || vj_cur <= 0.0 || j < ignore_d + 4 {
+                return (0.0, vj_cur);
+            }
+            if !passes_transverse_ridge(&left_oe, j) {
                 return (0.0, vj_cur);
             }
             let left_ratio = if left_m_sum[j] > 1.0 {
@@ -1851,6 +1980,7 @@ fn fit_directional_stripes(
                 right_m_sum[j],
                 cfg.stripe_l1_z,
                 cont_block_bins,
+                dil_bins,
             )
         })
         .collect();
@@ -2568,10 +2698,86 @@ mod tests {
                 (y, bg, basis, 0.05)
             })
             .collect();
-        let (gamma, _) = fit_stripe_1d_profile(&rows, 100, 1.0, 1.0, 20.0, 20.0, 4.0, 5);
+        let (gamma, _) = fit_stripe_1d_profile(&rows, 100, 1.0, 1.0, 20.0, 20.0, 4.0, 5, 1);
         assert!(
             gamma > 0.0,
             "sparse 1 kb continuous real stripe must survive trimmed continuity gate, got gamma={gamma}"
+        );
+    }
+
+    #[test]
+    fn broad_domain_edge_is_not_absorbed_as_1d_stripe() {
+        // 160 bins at 1 kb (`160 kb`): a 40 kb 2D elevated microcompartment block `[60..100) x [60..100)`
+        // sits inside a flat background. Bin 60 has higher right flank than left flank, yet shares the
+        // exact same rightward elevation as parallel rows `64..72`, so transverse ridge contrast must
+        // prevent bin 60 (and neighboring domain rows) from being falsely called as 1D stripes.
+        let n = 160usize;
+        let max_d = 90usize;
+        let mut triplets = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let mut mu = 80.0 * d.powf(-1.05);
+                if (60..100).contains(&i) && (60..100).contains(&j) {
+                    mu *= 2.0;
+                }
+                let y = mu.round().max(0.0) as f32;
+                if y > 0.0 {
+                    triplets.push((i as u32, j as u32, y));
+                }
+            }
+        }
+        let mat = BandMatrix::from_triplets("chrDom".into(), (n as u64) * 1_000, 1_000, n, max_d, &triplets);
+        let mask = BinMask::from_valid(vec![true; n], 1_000);
+        let bundle = ChromBundle {
+            matrix: mat,
+            mask,
+            coarse_cis: None,
+        };
+        let m = fit_model_1d(&bundle, &Model1DConfig::default());
+        assert_eq!(
+            m.gamma_right[60], 0.0,
+            "broad 2D domain edge must not be falsely called as a 1D stripe, got {}",
+            m.gamma_right[60]
+        );
+    }
+
+    #[test]
+    fn multigrid_1kb_tad_boundary_stripe_is_recovered() {
+        // 200 bins at 1 kb (`200 kb` -> triggers `5 kb -> 1 kb` multigrid, `200 / 5 = 40 >= 32`):
+        // strong TAD barrier at edge 99.5 + rightward extrusion stripe launched from bin 100.
+        let n = 200usize;
+        let max_d = 90usize;
+        let mut triplets = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let p0 = 120.0 * d.powf(-1.05);
+                let b_ext = if i < 100 && j >= 100 { (-1.6f64).exp() } else { 1.0 };
+                let b_bg = 0.15 + 0.85 * b_ext;
+                let stripe = if i == 100 && j >= 103 {
+                    35.0 * d.powf(-0.20) * (-d / 120.0).exp()
+                } else {
+                    0.0
+                };
+                let y = (p0 * b_bg + stripe).round().max(0.0) as f32;
+                if y > 0.0 {
+                    triplets.push((i as u32, j as u32, y));
+                }
+            }
+        }
+        let mat = BandMatrix::from_triplets("chrMG".into(), (n as u64) * 1_000, 1_000, n, max_d, &triplets);
+        let mask = BinMask::from_valid(vec![true; n], 1_000);
+        let bundle = ChromBundle {
+            matrix: mat,
+            mask,
+            coarse_cis: None,
+        };
+        let m = fit_model_1d(&bundle, &Model1DConfig::default());
+        assert!(
+            m.gamma_right[100] > 0.0,
+            "multigrid 1 kb TAD-boundary rightward stripe at bin 100 should be recovered, got {}",
+            m.gamma_right[100]
         );
     }
 }

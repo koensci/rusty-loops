@@ -283,7 +283,7 @@ fn main() -> Result<()> {
             );
         }
         if let Some(ref mut w) = barriers_writer {
-            write_chrom_barriers_bed(w, &r.chrom, r.chrom_len_bp, &r.model, &mut barrier_id)?;
+            write_chrom_barriers_bed(w, &r.barriers, &mut barrier_id)?;
         }
         if let Some(ref mut w) = stripes_writer {
             write_chrom_stripes_bed(w, &r.chrom, r.chrom_len_bp, &r.model, &mut stripe_id)?;

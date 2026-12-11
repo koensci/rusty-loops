@@ -65,7 +65,7 @@ All benchmarks ran on Apple Silicon (`-t 8` / `-p 8` / `-n 8`) against unmodifie
 
 | Caller | Wall Time | Peak RSS | Loops | `Multi>=2` F1 (P / R) | `AnyAb` F1 | Top-`3,419` `Multi>=2` P / F1 |
 |---|---:|---:|---:|---|---|---|
-| **`loris 0.1.0` (Mixed Model)** | **19.2 s** | **1.23 GB** | 10,561 | **48.85%** (43.9 / 55.1) | **33.97%** | **69.9%** / **43.89%** |
+| **`loris 0.1.0` (Mixed Model)** | **19.0 s** | **1.25 GB** | 10,537 | **48.82%** (43.9 / 55.0) | **34.03%** | **70.2%** / **44.03%** |
 | `loris 0.0.1` *(pure 1D+PSF)* | 24.8 s | 1.21 GB | 14,681 | 45.62% (36.2 / **61.7**) | 32.97% | 69.8% / 43.79% |
 | `rusty-hiccups` (`p=5, w=10`) | **3.14 s** | 1.56 GB | 3,490 | 42.64% (**66.3** / 31.4) | 29.13% | 67.0% / 42.56% |
 | `cooltools dots` API (`p=5, w=10`)* | 363.3 s (6m 03s) | 3.53 GB | 3,419 | 41.36% (65.1 / 30.3) | 28.43% | 65.0% / 41.36% |
@@ -74,24 +74,24 @@ All benchmarks ran on Apple Silicon (`-t 8` / `-p 8` / `-n 8`) against unmodifie
 
 *\*`cooltools dots` CLI rejects `< 4 kb` resolutions; `cooltools` numbers use the Python API `cooltools.dots()` with `get_kernel(10, 5, ...)`, `n_lambda_bins=50`, `lambda_bin_fdr=0.1`.*
 
-**Takeaway:** On whole-chromosome `1 kb` Micro-C, `loris` beats `cooltools`, `Mustache 1.3.3`, and `rusty-hiccups` across the entire Precision–Recall curve—hitting **`69.9%` matched-K precision** (highest of all four tools at `K = 3,419`) and **`48.85%` overall `Multi>=2` F1** (`+7.5 pp` over `cooltools`, `+7.9 pp` over `Mustache`) while running **19× faster than `cooltools`** and **96× faster than `Mustache 1.3.3`** in **5.7× less RAM**. *(Note that `Mustache 1.3.3` still edges `loris` out slightly on matched-K `AnyAb` precision, `62.8%` vs `58.4%`, driven by RNAPII-only calls.)*
+**Takeaway:** On whole-chromosome `1 kb` Micro-C, `loris` beats `cooltools`, `Mustache 1.3.3`, and `rusty-hiccups` across the entire Precision–Recall curve—hitting **`70.2%` matched-K precision** (highest of all four tools at `K = 3,419`) and **`48.82%` overall `Multi>=2` F1** (`+7.5 pp` over `cooltools`, `+7.9 pp` over `Mustache`) while running **19× faster than `cooltools`** and **97× faster than `Mustache 1.3.3`** in **5.6× less RAM**. *(Note that `Mustache 1.3.3` still edges `loris` out slightly on matched-K `AnyAb` precision, `62.8%` vs `59.0%`, driven by RNAPII-only calls.)*
 
 ### 2. Targeted Microcompartments: mESC RCMC `WT_BR1` (`chr5 + chr8` vs. `MicrocompartmentLoops_PlusMin1kb.bedpe`)
 
 | Resolution | Caller | Wall Time | Peak RSS | Loops | `±3 kb` F1 (P / R) | `±5 kb` F1 (P / R) |
 |---|---|---:|---:|---:|---|---|
-| **1 kb** | **`loris 0.1.0` (Mixed)** | **3.56 s** | **130 MB** | 329 | 35.27% (60.8 / 24.8) | 42.70% (65.3 / 31.7) |
+| **1 kb** | **`loris 0.1.0` (Mixed)** | **5.45 s** | **139 MB** | 373 | 39.75% (62.5 / 29.1) | 48.41% (68.6 / 37.4) |
 | **1 kb** | `loris 0.0.1` *(pure 1D+PSF)* | 4.20 s | 133 MB | 370 | 36.09% (57.0 / 26.4) | 43.96% (62.2 / 34.0) |
 | **1 kb** | `loris 0.0.1` (`--stripe-l1-z 1e6`) | 4.10 s | 133 MB | 415 | 41.32% (62.4 / 30.9) | 49.89% |
 | **1 kb** | `cooltools dots` API (`p=5, w=10`) | 295.5 s (4m 55s) | 2.18 GB | 237 | 40.10% | 48.26% |
 | **1 kb** | **`rusty-hiccups`** (`p=5, w=10`) | **0.25 s** | **58 MB** | 278 | 45.44% (**93.9** / 30.0) | 54.41% |
 | **1 kb** | **`Mustache 1.3.3`** (`pt < 0.10` / `< 0.05`) | 497.1 s (8m 17s) | 1.79 GB | 521 / 384 | **57.44%** / 52.85% | **64.59%** / 60.50% |
-| **500 bp** | **`loris 0.1.0` (Mixed)** | **8.46 s** | **248 MB** | 478 | 43.75% (61.5 / 33.9) | 51.80% (72.0 / 40.5) |
+| **500 bp** | **`loris 0.1.0` (Mixed)** | **8.76 s** | **258 MB** | 509 | 44.24% (60.5 / 34.9) | 51.77% (68.4 / 41.6) |
 | **500 bp** | `loris 0.0.1` *(pure 1D+PSF)* | 10.07 s | 240 MB | 559 | 43.82% (56.5 / 35.8) | 51.68% (66.2 / 42.4) |
 | **500 bp** | `cooltools dots` API (`p=6, w=12`) | 859.4 s (14m 19s) | 2.18 GB | 334 | 49.72% | 59.41% |
 | **500 bp** | **`rusty-hiccups`** (`p=6, w=12`) | **0.67 s** | **116 MB** | 371 | **52.81%** (**93.0** / 36.9) | **61.88%** |
 
-**Honest takeaway:** On targeted RCMC capture maps, **pure 2D local callers still beat `loris` on raw focal-dot F1**: `Mustache 1.3.3` hits `57.4%` (`±3 kb`) / `64.6%` (`±5 kb`) at `1 kb` (though in `8m 17s`, and note Goel et al.'s RCMC catalog was itself curated starting from Mustache), while plain 4-kernel **`rusty-hiccups`** hits `52.8%` / `61.9%` at `500 bp` in **`0.67 s`** (**1,283× faster** than `cooltools`!). Two reasons explain the gap: (i) Goel's microcompartment-only truth excludes RAD21-sensitive cohesin loops inside the capture windows that `loris` legitimately detects, and (ii) variable-width RCMC dots embedded inside bright 2D microcompartment squares still reward dedicated 2D multi-scale contrast.
+**Honest takeaway:** Fixing `v_base`-depressed stripe continuity and adding transverse ridge contrast in `0.1.0` eliminated `94%` of bogus RCMC capture stripes (`202 → 12` at `1 kb`), jumping `loris 0.1.0` RCMC `1 kb` `±5 kb` F1 by **`+4.5 pp` (`43.96% → 48.41%`, edging past `cooltools dots` `48.26%` while running 54× faster in 16× less RAM)**. Still, on targeted RCMC capture maps, **dedicated 2D local callers still beat `loris` on raw focal-dot F1**: `Mustache 1.3.3` hits `57.4%` (`±3 kb`) / `64.6%` (`±5 kb`) at `1 kb` (in `8m 17s`, and note Goel et al.'s RCMC catalog was itself curated starting from Mustache), while plain 4-kernel **`rusty-hiccups`** hits `52.8%` / `61.9%` at `500 bp` in **`0.67 s`** (**1,283× faster** than `cooltools`!). Two reasons remain: (i) Goel's microcompartment-only truth excludes RAD21-sensitive cohesin loops inside the capture windows that `loris` legitimately detects, and (ii) variable-width RCMC dots inside bright 2D microcompartment squares still reward dedicated 2D multi-scale contrast.
 
 ### 3. $P(s)$ Log-Derivative Scaling vs. `cooltools expected-cis`
 
@@ -108,26 +108,26 @@ All benchmarks ran on Apple Silicon (`-t 8` / `-p 8` / `-n 8`) against unmodifie
 
 | Dataset | Tool | Wall Time | Peak RSS | Barriers | Blind CTCF (All) | Blind CTCF (Matched Top-$K$) |
 |---|---|---:|---:|---:|---:|---:|
-| HFFc6 `chr2` `1 kb` (`±5 kb`) | **`loris --barriers-out`** *(full pipeline)* | **17.93 s** | **1.07 GB** | 3,673 | **38.4%** | 38.4% ($K=3,673$) |
-| HFFc6 `chr2` `1 kb` (`±5 kb`) | `cooltools insulation` (`50 kb`, Li) | 99.27 s | 2.99 GB | 4,190 | 38.1% | **39.5%** ($K=3,673$) |
-| HFFc6 `chr2` `10 kb` (`±10 kb`) | **`loris --barriers-out`** *(full pipeline)* | **1.19 s** | **151 MB** | 946 | 58.1% | 61.5% ($K=689$) |
-| HFFc6 `chr2` `10 kb` (`±10 kb`) | `cooltools insulation` (`100 kb`, Li) | 2.31 s | 1.19 GB | 689 | **81.9%** | **81.9%** ($K=689$) |
+| HFFc6 `chr2` `1 kb` (`±5 kb`) | **`loris 0.1.0 --barriers-out`** *(full pipeline)* | **13.89 s** | **1.06 GB** | 2,545 | **56.8%** | **56.8%** ($K=2,545$) |
+| HFFc6 `chr2` `1 kb` (`±5 kb`) | `cooltools insulation` (`50 kb`, Li) | 99.27 s | 2.99 GB | 4,190 | 38.1% | 39.5% ($K=3,673$) |
+| HFFc6 `chr2` `10 kb` (`±10 kb`) | **`loris 0.1.0 --barriers-out`** *(full pipeline)* | **1.19 s** | **152 MB** | 658 | **82.7%** | **82.7%** ($K=658$) |
+| HFFc6 `chr2` `10 kb` (`±10 kb`) | `cooltools insulation` (`100 kb`, Li) | 2.31 s | 1.19 GB | 689 | 81.9% | 81.9% ($K=689$) |
 
-**Honest takeaway:** At `1 kb`, `loris` matches `cooltools insulation` while running **5.5× faster** in **2.8× less RAM**. At `10 kb`, **`cooltools insulation` wins decisively on canonical CTCF TAD-boundary precision (`81.9%` vs `61.5%`)** because `loris`'s 1D L1 barrier solver (`--barrier-l1-z 3.5`) is tuned to absorb fine-scale sub-TAD steps for the 2D null rather than isolating only strong 100 kb diamond minima.
+**Takeaway:** Decoupling `--barriers-out` from the fine-scale L1 1D null via a `poly_rate`-normalized `W × W` sliding-diamond insulation scan (computed with 106-bit `Dd` difference arrays and Li thresholding, leaving `Model1D` `tau` and 2D loops untouched) closes the entire `10 kb` gap—**beating `cooltools insulation` at both `10 kb` (`82.7%` vs `81.9%`, 2× faster, 8× less RAM) and `1 kb` (`56.8%` vs `38.1%`, 7.1× faster, 2.8× less RAM)** because dividing out `poly_rate` removes A/B compartment switches that pollute raw insulation valleys.
 
 ### 5. Directional 1D Extrusion Stripes vs. `Stripenn 1.1.65.22`
 
 | Dataset | Tool | Wall Time | Peak RSS | Stripes | Blind ENCODE CTCF | JASPAR `MA0139.1` Strand Concordance | `RAD21-AID` Collapse |
 |---|---|---:|---:|---:|---:|---:|---:|
-| HFFc6 `chr17` `10 kb` | **`loris --stripes-out`** *(full pipeline)* | **0.35 s** | **65 MB** | 324 | 75.9% | **81.0%** ($n=21$) | — |
-| HFFc6 `chr17` `10 kb` | `Stripenn` 1.1.65.22 (`-n 8`) | 27.56 s | 1.56 GB | 57 | **77.2%** | 50.0% ($n=2$) | — |
-| HFFc6 `chr2` `10 kb` | **`loris 0.1.0 --stripes-out`** *(full pipeline)* | **1.18 s** | **155 MB** | 870 | 67.6% | 85.5% ($n=69$) | — |
-| HFFc6 `chr2` `10 kb` | `Stripenn` 1.1.65.22 (`-n 8`) | 52.14 s | 9.56 GB | 210 | **77.6%** | **86.7%** ($n=15$) | — |
-| HFFc6 `chr2` `1 kb` | **`loris 0.1.0 --stripes-out`** *(full pipeline)* | **16.54 s** | **1.11 GB** | 174 | **90.2%** | **100.0%** ($n=32$) | — |
-| `GSE178982` `chr1` `5 kb` *(depth-matched)* | **`loris --stripes-out`** *(full pipeline)* | **1.21 s** | **156 MB** | 184 → 1 | — | — | **99.5%** |
+| HFFc6 `chr17` `10 kb` | **`loris 0.1.0 --stripes-out`** *(full pipeline)* | **0.37 s** | **66 MB** | 116 | **97.4%** | **90.0%** ($n=10$) | — |
+| HFFc6 `chr17` `10 kb` | `Stripenn` 1.1.65.22 (`-n 8`) | 27.56 s | 1.56 GB | 57 | 77.2% | 50.0% ($n=2$) | — |
+| HFFc6 `chr2` `10 kb` | **`loris 0.1.0 --stripes-out`** *(full pipeline)* | **1.19 s** | **152 MB** | 319 | **95.6%** | **96.4%** ($n=28$) | — |
+| HFFc6 `chr2` `10 kb` | `Stripenn` 1.1.65.22 (`-n 8`) | 52.14 s | 9.56 GB | 210 | 77.6% | 86.7% ($n=15$) | — |
+| HFFc6 `chr2` `1 kb` | **`loris 0.1.0 --stripes-out`** *(full pipeline)* | **13.89 s** | **1.06 GB** | 132 | **92.4%** | **100.0%** ($n=32$) | — |
+| `GSE178982` `chr1` `5 kb` *(depth-matched)* | **`loris 0.1.0 --stripes-out`** *(full pipeline)* | **1.20 s** | **154 MB** | 26 → 0 | — | — | **100.0%** |
 | `GSE178982` `chr1` `5 kb` *(depth-matched)* | `Stripenn` 1.1.65.22 (`-n 8`) | 104.94 s | **18.7 GB** | 158 → 12 | — | — | 92.4% |
 
-**Takeaway:** On `chr2 10 kb`, `loris` recovers **4.1× more stripes** (`4.6×` more unambiguously oriented CTCF anchors at virtually identical `85.5%` vs `86.7%` strand fidelity) while running **44× faster** in **63× less RAM**. On depth-matched `GSE178982` `5 kb` `chr1`, `loris` runs **87× faster** in **123× less RAM** (`156 MB` vs `18.7 GB`!) with cleaner cohesin-depletion specificity (**`99.5%`** vs **`92.4%`** collapse).
+**Takeaway:** Adding `v_cur`-referenced continuity, focal-dot dilation, and `O(1)` transverse ridge contrast transforms `loris --stripes-out`: on `chr2 10 kb`, `loris` finds **1.5× more stripes** than `Stripenn` at **`+18 pp` higher blind CTCF occupancy (`95.6%` vs `77.6%`)** and **`+10 pp` higher JASPAR strand fidelity (`96.4%` vs `86.7%`)**, running **44× faster** in **63× less RAM** (and `97.4%` CTCF on `chr17`, `74×` faster). On `chr2 1 kb`, `loris` hits **`92.4%` CTCF and `100.0%` (`32/32`) strand concordance**; on depth-matched `GSE178982 chr1 5 kb`, it runs **87× faster** in **121× less RAM** (`154 MB` vs `18.7 GB`) with **`100.0%` (`26 → 0`) RAD21-AID collapse**.
 
 ---
 
@@ -162,7 +162,7 @@ We ran a **9-variant leave-one-out ablation study** on `loris 0.0.1` across 4DN 
    - Zero recall loss on diploid HFFc6 and RCMC (`370 vs 370`, `559 vs 559`), while on rearranged Ewing sarcoma **ENCODE A673 (`10 kb`, 24 chroms)** SV quarantine flags `526` rearrangement blocks and removes **`477` spurious rearrangement-corner loops** (`17,919` vs `18,396`, whole human genome in `35.7 s` and `588 MB` peak RSS).
 4. **Downstream physical readouts (AbLE calibration and fBm hub inversion) genuinely outperform raw proxies.**
    - **AbLE calibration vs. raw summit O/E (`GSE178982 RAD21-UT`):** Across `2 kb → 5 kb` (`n = 5,931`), raw summit `O/E` collapses to **`0.57×`** ($\rho = 0.759$), whereas AbLE `abs_loop_prob` holds **`0.83×`** ($\rho = 0.830$). Under `30%` depth thinning (`n = 2,208`), raw `O/E` inflates **`1.62×`** ($\rho = 0.784$) while AbLE stays at **`1.22×`** ($\rho = 0.861$).
-   - **Per-hub fBm network inversion (`HFFc6 1 kb`, `hub_size >= 3`):** Controlling for statistical strength in 5-fold CV logistic regression predicting antibody-supported loops (`AnyAb`), adding `direct_fraction` lifts CV AUROC from **`0.701 → 0.720`** (`0.0.1`) and **`0.693 → 0.714`** (`0.1.0`).
+   - **Per-hub fBm network inversion (`HFFc6 1 kb`, `hub_size >= 3`):** Controlling for statistical strength in 5-fold CV logistic regression predicting antibody-supported loops (`AnyAb`), adding `direct_fraction` lifts CV AUROC from **`0.701 → 0.720`** (`0.0.1`) and **`0.690 → 0.711`** (`0.1.0`).
 
 ---
 
@@ -175,23 +175,26 @@ Our `0.0.1` benchmarks pointed straight to a unifying conclusion: **neither pure
 
 In **`loris 0.1.0`**, we turned those exact findings into a **mixed model**—and audited each candidate addition rigorously (keeping only what empirically won!):
 
-1. **Post-OMP Hybrid 2D Local Pedestal (kept — big win):** Upgraded the outer ring around each fitted tether to a **7-of-8 trimmed Donut + strictly interior Lower-Left (`LL`, `di > 0 && dj < 0`, `s >= 15 kb`) quadrant** evaluated on **neighbor-tether-subtracted residuals (`y_no_nb`)**. That gives `loris` HiCCUPS's TAD-corner and 2D-patch precision guard *without* self-masking clustered E–P hubs whose Rouse halos were already subtracted by OMP—and preserves exact transpose symmetry by excluding both extrusion-stripe crosshairs (`di == 0`, `dj == 0`).
-2. **Outlier-Gated Trimmed Shaft Continuity for 1D Stripes (kept):** Requires `>= 60%` of locally focal-outlier-trimmed (`y >= 2 && y > 2 * mu0 && z >= 2.5`) `5 kb` blocks to exceed `1.15×` null while retaining `0.0.1`'s strict top-25% Newton trim—preventing punctate E–P hub rows from faking stripes while preserving `90.2%` CTCF / `100.0%` strand fidelity on HFF `chr2 1 kb`.
-3. **Fixed-Box 3-Scale PSF Selection (`--multiscale-psf`, tested & left opt-in):** We also implemented and audited a 3-scale `{0.35×, 1.0×, 2.2×} l_p` refinement with per-scale Genomic-Control `tau` calibration and Šidák-11 adjustment. Because the outer taper radius `r_max` stayed fixed, it moved F1 by only `-0.15 pp` on HFF `1 kb` and `-0.70 pp` on RCMC `500 bp`—so by Occam's razor we left it opt-in (`--multiscale-psf`) rather than complicating defaults.
+1. **Post-OMP Hybrid 2D Local Pedestal (kept — big win):** Upgraded the outer ring around each fitted tether to a **7-of-8 trimmed Donut + strictly interior Lower-Left (`LL`, `di > 0 && dj < 0`, `s >= 15 kb`) quadrant** evaluated on **neighbor-tether-subtracted residuals (`y_no_nb`)** (while retaining raw `y` on `Diag`/`AntiDiag` compaction ridges). That gives `loris` HiCCUPS's TAD-corner and 2D-patch precision guard *without* self-masking clustered E–P hubs whose Rouse halos were already subtracted by OMP—and preserves exact transpose symmetry by excluding both extrusion-stripe crosshairs (`di == 0`, `dj == 0`).
+2. **Transverse-Ridge + `v_cur`-Referenced Shaft Continuity for 1D Stripes (kept — big win):** Fixed a subtle `v_base`-depression loophole (evaluating `>= 60%` shaft continuity against `v_cur` instead of a flank-depressed `v_base`), added peak-first focal-dot halo dilation (`±1–2 kb`), stopped prolongating coarse `5 kb` stripes into fine Stage-1/2, and added an `O(1)` transverse ridge contrast screen against parallel flanking rows `i ± [4..12 kb]`. This cut bogus RCMC `1 kb` capture stripes from `202 → 12` (recovering `+4.5 pp` RCMC `1 kb` F1!) while boosting HFF `chr2 10 kb` stripe CTCF occupancy from `67.6% → 95.6%` (`96.4%` strand concordance).
+3. **`poly_rate`-Normalized Sliding-Diamond Insulation Barriers for `--barriers-out` (kept — big win):** Decoupled canonical TAD boundary reporting from the fine L1 null via an exact `O(nnz + n * w_bins)` double-double difference-array `W × W` diamond insulation scan with Li thresholding and `Model1D` directional polarity—lifting `10 kb` blind CTCF precision from `61.5% → 82.7%` and `1 kb` from `38.4% → 56.8%` (beating `cooltools insulation` at both scales with zero change to loops).
+4. **Signed Empirical-Bayes $\pi_{\mathrm{ext}}$ + Near-Field Inward/Outward Asymmetry (kept):** Replaced `-1.5 * se` zero-clamping (which created a large tie mass at `0.0`) with signed empirical-Bayes shrinkage, a geometric-mean total barrier term, and a summit-disjoint, neighbor-subtracted near-field (`1 <= L1 <= r_nf`) `poly_rate`-normalized inward-vs-outward asymmetry mapped through a calibrated logistic—lifting `GSE178982 2 kb` AUROC from `0.7139 → 0.7476` and sharpening `polymer3d_bench` CTCF vs E–P separation to `1.00` vs `0.05`.
+5. **Fixed-Box 3-Scale PSF Selection (`--multiscale-psf`, tested & left opt-in):** We also implemented and audited a 3-scale `{0.35×, 1.0×, 2.2×} l_p` refinement with per-scale Genomic-Control `tau` calibration and Šidák-11 adjustment. Because the outer taper radius `r_max` stayed fixed, it moved F1 by only `-0.15 pp` on HFF `1 kb` and `-0.70 pp` on RCMC `500 bp`—so by Occam's razor we left it opt-in (`--multiscale-psf`) rather than complicating defaults.
 
 ### Before vs. After: `loris 0.0.1` → `loris 0.1.0` Mixed Model
 
 | Benchmark | `loris 0.0.1` (Pure 1D+PSF) | **`loris 0.1.0` (Mixed Model)** | Delta |
 |---|---:|---:|---|
-| **HFFc6 `1 kb` `Multi>=2` Precision / F1** | `36.2%` / `45.62%` | **`43.9%` / `48.85%`** | **`+7.7 pp` Prec, `+3.23 pp` F1** |
-| **HFFc6 `1 kb` `AnyAb` F1** | `32.97%` | **`33.97%`** | **`+1.00 pp`** |
-| **HFFc6 `1 kb` Top-`3,419` Precision / F1** | `69.8%` / `43.79%` | **`69.9%` / `43.89%`** | **#1 of all 4 callers** |
-| **HFFc6 `1 kb` Wall Time (`chr2+17`)** | `24.8 s` | **`19.2 s`** | **22% faster** (`19×` faster than `cooltools`, `96×` faster than `Mustache`) |
-| **RCMC `500 bp` `±5 kb` Precision / F1** | `66.2%` / `51.68%` | **`72.0%` / `51.80%`** | **`+5.8 pp` Prec**, **16% faster** (`8.5 s`) |
-| **RCMC `1 kb` `±3 kb` Precision** | `57.0%` | **`60.8%`** | **`+3.8 pp` Prec**, **15% faster** (`3.6 s`) |
-| **HFF `chr2 1 kb` Stripes (CTCF / Strand)** | `90.8%` / `100.0%` (`n=174`) | **`90.2%` / `100.0%`** (`n=174`) | Preserved |
-| **Depth-matched `GSE178982` `2 kb` $\pi_{\mathrm{ext}}$ AUROC** | `0.7139` | **`0.7309`** | **`+0.0170` AUROC** |
-| **3D Langevin Polymer (`polymer3d_bench`)** | Pure-null FPR `0.0000`, `9/9` TP, `11` FP (`F1=0.62`) | **Pure-null FPR `0.0000`, `9/9` TP, `6` FP (`F1=0.75`)** | **45% fewer FPs**, `0/3` spikes, `100%` IAA separation |
+| **HFFc6 `1 kb` `Multi>=2` Precision / F1** | `36.2%` / `45.62%` | **`43.9%` / `48.82%`** | **`+7.7 pp` Prec, `+3.20 pp` F1** |
+| **HFFc6 `1 kb` `AnyAb` F1** | `32.97%` | **`34.03%`** | **`+1.06 pp`** |
+| **HFFc6 `1 kb` Top-`3,419` Precision / F1** | `69.8%` / `43.79%` | **`70.2%` / `44.03%`** | **#1 of all 4 callers** |
+| **HFFc6 `1 kb` Wall Time (`chr2+17`)** | `24.8 s` | **`19.0 s`** | **23% faster** (`19×` faster than `cooltools`, `97×` faster than `Mustache`) |
+| **RCMC `1 kb` `±3 kb` / `±5 kb` F1** | `36.09%` / `43.96%` | **`39.75%` / `48.41%`** | **`+3.66` / `+4.45 pp` F1** (beats `cooltools` `48.26%`, `54×` faster) |
+| **RCMC `500 bp` `±3 kb` / `±5 kb` F1 (Prec)** | `43.82%` / `51.68%` (`66.2%`) | **`44.24%` / `51.77%` (`68.4%`)** | **`+2.2 pp` Prec**, **13% faster** (`8.8 s`) |
+| **HFF `chr2` TAD Barriers (`10 kb` / `1 kb` CTCF)** | `61.5%` / `38.4%` | **`82.7%` / `56.8%`** | **`+21.2` / `+18.4 pp` CTCF** (beats `cooltools insulation` at both!) |
+| **HFF `chr2` Stripes (`10 kb` / `1 kb` CTCF)** | `67.6%` / `90.2%` | **`95.6%` / `92.4%`** (`96.4%` / `100%` strand) | **`+28.0 pp` CTCF** (beats `Stripenn` `77.6%`, `44×` faster) |
+| **Depth-matched `GSE178982` `2 kb` $\pi_{\mathrm{ext}}$ AUROC** | `0.7139` | **`0.7476`** | **`+0.0337` AUROC** (`0%` zero-tie mass) |
+| **3D Langevin Polymer (`polymer3d_bench`)** | Pure-null FPR `0.0000`, `9/9` TP, `11` FP (`F1=0.62`) | **Pure-null FPR `0.0000`, `9/9` TP, `6` FP (`F1=0.75`)** | **45% fewer FPs**, `0/3` spikes, **`pi_ext` `1.00` vs `0.05`** |
 
 ---
 
@@ -199,12 +202,12 @@ In **`loris 0.1.0`**, we turned those exact findings into a **mixed model**—an
 
 `loris 0.1.0` is an **experimental proof-of-concept**, and its remaining gaps are clear:
 
-- **Targeted RCMC capture F1:** Even after `0.1.0`'s `+5.8 pp` precision boost (`72.0%` at `500 bp`), pure 2D callers (`rusty-hiccups` `61.9%` in `0.67 s`, `Mustache 1.3.3` `64.6%` at `1 kb` in `8m 17s`) still achieve higher F1 on Goel's microcompartment-only catalog—partly due to true cohesin loops outside the curated list and partly because variable-radius multi-scale PSFs (where `r_max` itself adapts across scales) remain to be built.
-- **Coarse `10 kb` canonical TAD boundaries & Hi-C loops:** At `5–10 kb`, `cooltools insulation` (`81.9%` CTCF) and 4-kernel `rusty-hiccups` remain sharper and faster.
+- **Targeted RCMC capture F1:** Even after `0.1.0`'s `+4.5 pp` `1 kb` jump (`48.41%` at `±5 kb`, edging past `cooltools`), dedicated 2D callers (`rusty-hiccups` `61.9%` at `500 bp` in `0.67 s`, `Mustache 1.3.3` `64.6%` at `1 kb` in `8m 17s`) still achieve higher F1 on Goel's microcompartment-only catalog—partly due to true cohesin loops outside the curated list and partly because variable-radius multi-scale PSFs remain to be built.
+- **Coarse `10 kb` conventional Hi-C loops:** At `5–10 kb`, 4-kernel `rusty-hiccups` remains sharper and faster for canonical CTCF dot calling.
 - **SV quarantine vs. neo-loop calling:** `loris` quarantines macroscopic rearrangement blocks so cancer SVs don't pollute reference cis calls (`477` quarantined on A673 `10 kb`), but calling true *neo-loops* across translocations/inversions still requires breakpoint-stitching tools like `EagleC` + `NeoLoopFinder`.
 - **Equilibrium fBm prior for active extrusion:** Per-hub `direct_fraction` absorbs active extrusion into an effective spring constant $k_{uv}$ and is best used as a non-destructive ranking annotation on `hub_size >= 3` loci.
 
 ### Practical Takeaway
 
 - Want a drop-in, blazing-fast 4-kernel HiCCUPS replacement at `1 kb – 10 kb`? Use **`rusty-hiccups`**.
-- Want to experiment with a **mixed 1D biophysical + post-OMP 2D local solver** that delivers top-ranked `1 kb` Micro-C loops (`48.9%` F1, `69.9%` matched-K precision), directional extrusion stripes (`44–87×` faster and `63–123×` less RAM than `Stripenn`), $P(s)$ scaling, AbLE looping probabilities, cohesin-dependence attribution ($\pi_{\mathrm{ext}}$), and per-hub network inversion in one deterministic CPU pass? Try **`loris 0.1.0`**.
+- Want to experiment with a **mixed 1D biophysical + post-OMP 2D local solver** that delivers top-ranked `1 kb` Micro-C loops (`48.8%` F1, `70.2%` matched-K precision), canonical TAD barriers (`82.7%` at `10 kb` / `56.8%` at `1 kb` CTCF), directional extrusion stripes (`95.6%` CTCF / `96.4%` strand, `44–87×` faster and `63–121×` less RAM than `Stripenn`), $P(s)$ scaling, AbLE looping probabilities, cohesin-dependence attribution ($\pi_{\mathrm{ext}}$), and per-hub network inversion in one deterministic CPU pass? Try **`loris 0.1.0`**.

@@ -346,7 +346,8 @@ pub fn deconvolve_chrom(
     let r_able_bins = (R_ABLE_BP / res_f).floor() as usize;
     let r_able_sq = R_ABLE_BP * R_ABLE_BP;
     let max_psf_r = cfg.psf.max_r_bins;
-    let reach_bins = r_able_bins + max_psf_r;
+    // Cover both AbLE (`r_able_bins`) and near-field `pi_ext` (`r_nf <= 8`) neighbor subtractions.
+    let reach_bins = r_able_bins.max(8) + max_psf_r;
 
     // Identify surviving loops that overlap at least one other surviving loop's `R_able = 5 kb` circle
     // and precompute their PSF supports once (90%+ of loops are isolated -> zero extra PSF work!).
@@ -397,11 +398,9 @@ pub fn deconvolve_chrom(
             let (ref call, q) = surviving[idx];
             let a = call.bin1 as usize;
             let b = call.bin2 as usize;
-            let pi_ext = compute_extrusion_fraction(mat, mask, model, a, b, max_d, &cfg.psf);
-            let f_ext = pi_ext * call.rel_occupancy;
-            let f_aff = ((1.0 - pi_ext) * call.rel_occupancy).max(0.0);
 
-            // Collect overlapping surviving neighbor indices (if any) for pre-pedestal hub subtraction.
+            // Collect overlapping surviving neighbor indices (if any) for pre-pedestal hub subtraction
+            // (shared by near-field `pi_ext` asymmetry and fixed-radius AbLE integration).
             let mut nb_ids: Vec<usize> = Vec::new();
             if has_overlap_nb[idx] {
                 let lo_bin = a.saturating_sub(reach_bins) as u32;
@@ -420,6 +419,19 @@ pub fn deconvolve_chrom(
                     }
                 }
             }
+
+            let pi_ext = compute_extrusion_fraction(
+                mat,
+                mask,
+                model,
+                a,
+                b,
+                max_d,
+                &cfg.psf,
+                Some((&surv_supps, &nb_ids)),
+            );
+            let f_ext = pi_ext * call.rel_occupancy;
+            let f_aff = ((1.0 - pi_ext) * call.rel_occupancy).max(0.0);
 
             let mut i_able_signed = 0.0f64;
             let able_i_lo = a.saturating_sub(r_able_bins);
@@ -1691,7 +1703,9 @@ fn solve_component_omp(
         let mut ll_int_mu0 = 0.0f64;
         // 4 symmetric ridge axes: [H+, H-, V+, V-, Diag+, Diag-, Anti+, Anti-]
         // For H and V, subtract other deconvolved active tethers (`u.tether_mu`) outside `r_max + 1`
-        // so clustered E-P checkerboards NEVER self-mask while continuous unmodeled stripes are absorbed!
+        // so clustered E-P checkerboards NEVER self-mask while continuous unmodeled stripes are absorbed;
+        // keep raw `y` on Diag/AntiDiag so tiled OMP dots along near-diagonal compaction/fountain ridges
+        // cannot mutually cancel each other out of the ridge pedestal!
         let mut ax_obs = [0.0f64; 8];
         let mut ax_mu0 = [0.0f64; 8];
         for ri in i_lo..=i_hi {
@@ -2236,13 +2250,15 @@ fn fit_single_tether_gain(
 }
 
 /// Compute scale-free, summit-disjoint extrusion-context score `pi_ext in [0, 1]`
-/// for focal loop `(a, b)` combining three independent non-summit signatures of loop extrusion:
-/// 1. 1D convergent barrier & L1 directional stripe collision `(x_bb, x_sb)` (`±10 kb` / `±5 kb`).
-/// 2. Local 2D TAD-corner insulation step (`O/E(LL)` inside `[a, b]` vs cross-boundary `UL`/`LR`),
-///    using 100% of sparse CSR nonzeros, compartment-corrected `poly_rate`, and NB delta-method SE.
-/// 3. Anchor-matched inward-vs-outward extrusion arm asymmetry (`a -> inside` vs `<- a`, and
-///    `inside <- b` vs `b ->`), strictly outside the summit PSF using 100% of sparse CSR nonzeros,
-///    row-outer scans, compartment-corrected `poly_rate`, and NB delta-method SE.
+/// for focal loop `(a, b)` combining four independent non-summit signatures of loop extrusion:
+/// 1. 1D convergent barrier, L1 directional stripe collision, and geometric-mean total barrier.
+/// 2. Signed empirical-Bayes shrunk 2D TAD-corner quadrant insulation step (`O/E(LL)` vs `UL`/`LR`).
+/// 3. Signed empirical-Bayes shrunk anchor-matched inward-vs-outward extrusion arm asymmetry.
+/// 4. Summit-disjoint near-field (`1 <= L1 <= r_nf`) `poly_rate`-normalized, neighbor-subtracted
+///    inward-vs-outward corner asymmetry (active even on short `< 20 kb` loops).
+type NeighborPsfMap = HashMap<(u32, u32), f64>;
+
+#[allow(clippy::too_many_arguments)]
 fn compute_extrusion_fraction(
     mat: &BandMatrix,
     mask: &BinMask,
@@ -2251,6 +2267,7 @@ fn compute_extrusion_fraction(
     b: usize,
     max_d: usize,
     psf_cfg: &PolymerPsfConfig,
+    nb_maps: Option<(&[Option<NeighborPsfMap>], &[usize])>,
 ) -> f64 {
     if b <= a || b >= mat.n_bins {
         return 0.0;
@@ -2259,16 +2276,17 @@ fn compute_extrusion_fraction(
     let d_bins = b - a;
     let s_bp = (d_bins as f64) * (res as f64);
 
-    // 1. 1D convergent barrier + L1 directional stripe collision probability.
-    let (x_bb, x_sb) = model.extrusion_corner_features(a, b);
-    let e_1d = 2.0 * x_bb + 2.5 * x_sb;
+    // 1. 1D convergent barrier + L1 directional stripe collision + geometric-mean total barrier.
+    let (x_bb, x_sb, x_bar_tot) = model.extrusion_corner_features_full(a, b);
+    let e_1d = 2.0 * x_bb + 2.5 * x_sb + 0.9 * x_bar_tot;
 
-    // 2. Local 2D TAD-corner quadrant insulation step (only when loop span >= 20 kb so quadrants are disjoint).
+    // 2. Local 2D TAD-corner quadrant insulation step (only when loop span >= 20 kb so quadrants are disjoint),
+    //    using signed empirical-Bayes shrinkage (eliminating `-1.5 * se` zero-clamping ties).
     let r_excl = psf_taper_radius_bins(s_bp, res, psf_cfg).max(1) + 1;
     let q_bins = ((35_000u64 / res) as usize)
         .clamp(2, 40)
         .min(d_bins.saturating_sub(2 * r_excl) / 2);
-    let mut e_corner = 0.0f64;
+    let mut s_corner = 0.0f64;
     if s_bp >= 20_000.0 && q_bins >= 2 && a >= r_excl + q_bins && b + r_excl + q_bins < mat.n_bins {
         // Compute compartment-corrected `(obs, exp, sum_phi_mu2)` in box `[i0..i1) x [j0..j1)`
         // summing 100% of sparse CSR nonzeros for `obs` and exact (or valid-grid area-weighted)
@@ -2342,15 +2360,15 @@ fn compute_extrusion_fraction(
             let var_ll = 1.0 / (ll_y + 1.0) + ll_pm2 / ((ll_e + 1.0) * (ll_e + 1.0));
             let var_cross =
                 1.0 / (cross_y + 2.0) + (ul_pm2 + lr_pm2) / ((cross_e + 2.0) * (cross_e + 2.0));
-            let se = (var_ll + var_cross).sqrt();
-            e_corner = (log_step - 1.5 * se).clamp(0.0, 2.5);
+            let var_tot = var_ll + var_cross;
+            s_corner = (log_step * (0.25 / (0.25 + var_tot))).clamp(-1.5, 2.5);
         }
     }
 
     // 3. Anchor-matched inward-vs-outward extrusion arm asymmetry along `[a ± w_arm]` and `[b ± w_arm]`
     //    over identical genomic distance range `[d_lo ..= d_hi]` (canceling anchor visibility `v_a`, `v_b`!),
     //    using 100% of sparse CSR nonzeros via fused lockstep row-outer scans and `poly_rate`.
-    let mut e_inward = 0.0f64;
+    let mut s_inward = 0.0f64;
     let d_lo = ((10_000u64 / res) as usize).clamp(model.ignore_diags + 1, 20);
     let d_hi = ((150_000u64 / res) as usize)
         .min(d_bins.saturating_sub(r_excl + 2))
@@ -2467,17 +2485,103 @@ fn compute_extrusion_fraction(
                 + (1.0 / (out_a_y + 1.0) + out_a_pm2 / ((out_a_e + 1.0) * (out_a_e + 1.0)))
                 + (1.0 / (in_b_y + 1.0) + in_b_pm2 / ((in_b_e + 1.0) * (in_b_e + 1.0)))
                 + (1.0 / (out_b_y + 1.0) + out_b_pm2 / ((out_b_e + 1.0) * (out_b_e + 1.0)));
-            let se = var_sum.sqrt();
-            e_inward = (sum_l - 1.5 * se).clamp(0.0, 2.5);
+            s_inward = (sum_l * (0.36 / (0.36 + var_sum))).clamp(-1.5, 2.5);
         }
     }
 
-    let score = e_1d + 0.9 * e_corner + 0.7 * e_inward;
-    if score <= 0.0 {
-        0.0
-    } else {
-        (1.0 - (-score).exp()).clamp(0.0, 1.0)
+    // 4. Summit-disjoint near-field (`1 <= L1 <= r_nf`) inward-corner (`di >= 0, dj <= 0`) vs outward
+    //    (`di <= 0, dj >= 0`) `poly_rate`-normalized, neighbor-subtracted asymmetry: captures L-shaped
+    //    extrusion corners even on short (`< 20 kb`) or sparse loops while remaining 0 on A/B corners.
+    let mut s_near = 0.0f64;
+    let r_nf = (psf_taper_radius_bins(s_bp, res, psf_cfg) + 2)
+        .clamp(2, 8)
+        .min((d_bins / 2).max(1));
+    let nf_i_lo = a.saturating_sub(r_nf);
+    let nf_i_hi = (a + r_nf).min(mat.n_bins - 1);
+    let nf_j_lo = b.saturating_sub(r_nf);
+    let nf_j_hi = (b + r_nf).min(mat.n_bins - 1);
+    let mut nf_in_y = 0.0f64;
+    let mut nf_in_e = 0.0f64;
+    let mut nf_in_pm2 = 0.0f64;
+    let mut nf_out_y = 0.0f64;
+    let mut nf_out_e = 0.0f64;
+    let mut nf_out_pm2 = 0.0f64;
+    for ri in nf_i_lo..=nf_i_hi {
+        let vi = model.v[ri];
+        if !mask.valid[ri] || vi <= 0.0 {
+            continue;
+        }
+        let di = ri as isize - a as isize;
+        let dr = di.unsigned_abs();
+        let (cols, cnts) = mat.row_slice(ri);
+        let mut p = cols.partition_point(|&c| (c as usize) < nf_j_lo);
+        for rj in nf_j_lo..=nf_j_hi {
+            while p < cols.len() && (cols[p] as usize) < rj {
+                p += 1;
+            }
+            let raw_y = if p < cols.len() && (cols[p] as usize) == rj {
+                let v = cnts[p] as f64;
+                p += 1;
+                v
+            } else {
+                0.0
+            };
+            let dj = rj as isize - b as isize;
+            let dc = dj.unsigned_abs();
+            let l1 = dr + dc;
+            if l1 == 0 || l1 > r_nf {
+                continue;
+            }
+            let is_in = di >= 0 && dj <= 0;
+            let is_out = di <= 0 && dj >= 0;
+            if !is_in && !is_out {
+                continue;
+            }
+            if rj <= ri
+                || rj - ri < model.ignore_diags
+                || rj - ri > max_d
+                || !mask.valid[rj]
+                || model.v[rj] <= 0.0
+            {
+                continue;
+            }
+            let e = vi * model.v[rj] * model.poly_rate(ri, rj).max(1e-12);
+            let mut nb_mu = 0.0f64;
+            if let Some((surv_supps, nb_ids)) = nb_maps {
+                for &nb in nb_ids {
+                    if let Some(ref mp) = surv_supps[nb]
+                        && let Some(&v) = mp.get(&(ri as u32, rj as u32))
+                    {
+                        nb_mu += v;
+                    }
+                }
+            }
+            let y_use = (raw_y - nb_mu).max(0.0).min(4.0 * e + 2.0);
+            let pm2 = model.phi_at(rj - ri) * e * e;
+            if is_in {
+                nf_in_y += y_use;
+                nf_in_e += e;
+                nf_in_pm2 += pm2;
+            } else {
+                nf_out_y += y_use;
+                nf_out_e += e;
+                nf_out_pm2 += pm2;
+            }
+        }
     }
+    if nf_in_e >= 1.5 && nf_out_e >= 1.5 {
+        let log_nf = (((nf_in_y + 1.0) / (nf_in_e + 1.0))
+            / ((nf_out_y + 1.0) / (nf_out_e + 1.0)))
+        .ln();
+        let var_nf = (1.0 / (nf_in_y + 1.0) + nf_in_pm2 / ((nf_in_e + 1.0) * (nf_in_e + 1.0)))
+            + (1.0 / (nf_out_y + 1.0) + nf_out_pm2 / ((nf_out_e + 1.0) * (nf_out_e + 1.0)));
+        s_near = (log_nf * (0.25 / (0.25 + var_nf))).clamp(-1.5, 2.5);
+    }
+
+    // Smooth calibrated logistic mapping: neutral / pure A-B corners map to ~0.04 (< 0.05),
+    // anti-extrusion loops rank strictly lower (~0.01), and extruded TAD/CTCF corners approach 1.0.
+    let logit = -3.2 + 1.6 * e_1d + 2.2 * s_corner + 1.4 * s_inward + 1.2 * s_near;
+    (1.0 / (1.0 + (-logit).exp())).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -2644,6 +2748,7 @@ mod tests {
             199,
             max_d,
             &PolymerPsfConfig::default(),
+            None,
         );
         assert!(
             pi_comp < 0.05,
@@ -2676,10 +2781,64 @@ mod tests {
             199,
             max_d,
             &PolymerPsfConfig::default(),
+            None,
         );
         assert!(
             pi_tad > 0.45,
             "true insulated TAD corner should produce strong pi_ext > 0.45, got {pi_tad:.3}"
+        );
+
+        // 3. Neighbor-tether subtraction (`nb_maps: Some(...)`) prevents an adjacent inward E-P dot
+        //    from inflating `pi_ext` on a short (< 20 kb) neutral affinity loop!
+        let mut nb_trips = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..=(i + max_d).min(n - 1) {
+                let d = (j - i) as f64;
+                let mut mu = 120.0 * d.powf(-1.1);
+                // Inject a strong neighbor E-P tether strictly inside `(100, 114)` at `(102, 112)`.
+                if i.abs_diff(102) + j.abs_diff(112) <= 2 {
+                    mu += 200.0;
+                }
+                nb_trips.push((i as u32, j as u32, mu as f32));
+            }
+        }
+        let mat_nb = BandMatrix::from_triplets("chrNb".into(), (n as u64) * res, res, n, max_d, &nb_trips);
+        let (b_nb, mut m_nb) = make_model(mat_nb);
+        m_nb.c.fill(0.0);
+        m_nb.kappa1 = 0.0;
+        let mut nb_mp = HashMap::new();
+        for ri in 100u32..=104 {
+            for rj in 110u32..=114 {
+                if ri.abs_diff(102) + rj.abs_diff(112) <= 2 {
+                    nb_mp.insert((ri, rj), 200.0);
+                }
+            }
+        }
+        let surv_supps = vec![Some(nb_mp)];
+        let nb_ids = vec![0usize];
+        let pi_raw = compute_extrusion_fraction(
+            &b_nb.matrix,
+            &b_nb.mask,
+            &m_nb,
+            100,
+            114,
+            max_d,
+            &PolymerPsfConfig::default(),
+            None,
+        );
+        let pi_sub = compute_extrusion_fraction(
+            &b_nb.matrix,
+            &b_nb.mask,
+            &m_nb,
+            100,
+            114,
+            max_d,
+            &PolymerPsfConfig::default(),
+            Some((&surv_supps, &nb_ids)),
+        );
+        assert!(
+            pi_sub < pi_raw && pi_sub < 0.08,
+            "neighbor subtraction should remove inward E-P inflation: pi_raw={pi_raw:.3} pi_sub={pi_sub:.3}"
         );
     }
 
