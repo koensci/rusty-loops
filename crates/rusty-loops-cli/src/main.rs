@@ -20,7 +20,9 @@ use rusty_loops_core::io::{
     CoolerLoadOptions, CoolerReader, PairsLoadOptions, load_pairs_file, read_chrom_sizes,
 };
 use rusty_loops_core::ps_scaling::{GenomePsPool, write_scaling_tsv};
-use rusty_loops_core::refine::{RefineConfig, refine_loops_from_pairs, write_refined_bedpe};
+use rusty_loops_core::refine::{
+    MAX_LOOP_PAD_BP, RefineConfig, refine_loops_from_pairs, write_refined_bedpe,
+};
 
 #[derive(Debug, Subcommand)]
 enum Commands {
@@ -206,12 +208,33 @@ fn run_refine(args: &RefineArgs) -> Result<()> {
             .build_global()
             .context("Failed to initialize Rayon thread pool")?;
     }
-    if !args.smooth_sigma_bp.is_finite() || args.smooth_sigma_bp <= 0.0 {
+    if !args.smooth_sigma_bp.is_finite()
+        || args.smooth_sigma_bp <= 0.0
+        || args.smooth_sigma_bp > 5_000.0
+    {
         bail!(
-            "--smooth-sigma-bp must be finite and > 0, got {}",
+            "--smooth-sigma-bp must be finite and in (0, 5000], got {}",
             args.smooth_sigma_bp
         );
     }
+    if args.replace_coords && args.footprint_half_width == 0 {
+        bail!("--footprint-half-width must be >= 1 when --replace-coords is set");
+    }
+    if let Some(pad) = args.loop_pad
+        && pad > MAX_LOOP_PAD_BP
+    {
+        bail!("--loop-pad ({pad}) must be <= {MAX_LOOP_PAD_BP} bp");
+    }
+
+    // Validate/create output file before streaming potentially billions of pairs.
+    let mut out_file = if args.output.as_os_str() != "-" {
+        Some(
+            File::create(&args.output)
+                .with_context(|| format!("Failed to create output '{}'", args.output.display()))?,
+        )
+    } else {
+        None
+    };
 
     let t0 = Instant::now();
     let cfg = RefineConfig {
@@ -224,13 +247,13 @@ fn run_refine(args: &RefineArgs) -> Result<()> {
     };
 
     let out = refine_loops_from_pairs(&args.bedpe, &args.pairs, &cfg)?;
-    if args.output.as_os_str() == "-" {
-        let stdout = std::io::stdout();
-        let mut w = BufWriter::new(stdout.lock());
+    if let Some(f) = out_file.take() {
+        let mut w = BufWriter::new(f);
         write_refined_bedpe(&mut w, &out, &cfg)?;
         w.flush()?;
     } else {
-        let mut w = BufWriter::new(File::create(&args.output)?);
+        let stdout = std::io::stdout();
+        let mut w = BufWriter::new(stdout.lock());
         write_refined_bedpe(&mut w, &out, &cfg)?;
         w.flush()?;
     }

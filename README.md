@@ -28,7 +28,7 @@ cargo build --release
 ./target/release/rusty-loops refine loops.bedpe contacts.pairs.gz \
   --replace-coords --footprint-half-width 100 -o loops.200bp.bedpe
 
-# Run unit & property tests (41 tests, incl. correlated-NB null calibration & refine super-resolution)
+# Run unit & property tests (42 tests, incl. correlated-NB null calibration & refine super-resolution)
 cargo test --workspace
 
 # Run the synthetic 3D off-lattice Langevin polymer sanity check
@@ -68,13 +68,13 @@ Works on **any** BEDPE (`rusty-loops`, `rusty-hiccups`, `cooltools`, `Mustache`)
 
 - **Super-resolution summits:** `summit1_bp`, `summit2_bp` (`--replace-coords` optionally rewrites `start1..end2` to `summit ± footprint_half_width`).
 - **Strand-resolved MNase footprint scores (ChIP-free):** `footprint_sharp{1,2}` (wall-to-flank log-ratio), `footprint_peak_ratio{1,2}` (`60 bp / 150 bp` concentration), `footprint_div_z{1,2}` (`-40 bp` `-`-strand / `+40 bp` `+`-strand divergent cut-wall z-score), `footprint_fwhm{1,2}_bp`.
-- **4-strand & sub-bin dispersion QC (blacklist-free):** `n_pairs`, `strand_chi2_p` (exact $\chi^2_3$ test of `[++, +-, -+, --]` uniformity), `same_strand_frac`, `min_iqr_bp`, `pileup_50bp_frac`, `qc_flag` (`PASS`, `LOW_READS`, `STRAND_SKEW`, `PILEUP_ARTIFACT`, `STRAND_AND_PILEUP`).
+- **4-strand & sub-bin dispersion QC (blacklist-free):** `n_pairs`, `strand_chi2_p` (exact $\chi^2_3$ test of `[++, +-, -+, --]` uniformity), `same_strand_frac`, `min_iqr_bp`, `pileup_50bp_frac`, `qc_flag` (`PASS`, `LOW_READS`, `STRAND_SKEW`, `PILEUP_ARTIFACT`, `STRAND_AND_PILEUP`, `TRANS_SKIPPED`).
 
 **Verified on ENCODE A673 Micro-C (`ENCFF446XQA.pairs.gz`, `12.18M` real cis pairs across `chr1:10–30 Mb` + `chr1:121.5–125.5 Mb`):**
-- **Speed & RAM:** **`1.18 s`** wall time, **`8.4 MB`** peak RSS (`>10M pairs/s`).
-- **Base-pair CTCF super-resolution (single-motif `5 kb` anchors, `n = 190`, zero ChIP/sequence):** median error drops from **`1,094 bp` (midpoint) → `22 bp`** (**50× finer**; **`76.3%` within `±50 bp`**, **`84.2%` within `±100 bp`**, **`86.3%` within `±200 bp`**). On non-CTCF `H3K27ac+` enhancers (`n = 41`), error drops `898 bp → 332 bp` (`<=500 bp`: `34.1% → 73.2%`).
-- ***De novo* CTCF vs. non-CTCF anchor classification (`n = 297`, zero ChIP/sequence):** `footprint_sharp` **AUROC = `0.858`**, `footprint_peak_ratio` **AUROC = `0.851`**, `footprint_div_z` **AUROC = `0.786`**.
-- **Artifact QC (`1 kb` euchromatin vs. centromeric hotspot, zero blacklist):** `95.4%` (`208/218`) euchromatin `PASS`; `pileup_50bp_frac` AUROC = `0.772`, `same_strand_dev` AUROC = `0.739` (`0.820` combined).
+- **Speed & RAM:** **`0.72 s`** wall time, **`8.8 MB`** peak RSS (`~17M pairs/s`; `0.68 s` / `14.9 MB` on `1,218` dense `1 kb` loops).
+- **Base-pair CTCF super-resolution (single-motif `5 kb` anchors, `n = 190`, zero ChIP/sequence):** median error drops from **`1,094 bp` (midpoint) → `21 bp`** (**52× finer**; **`76.3%` within `±50 bp`**, **`84.2%` within `±100 bp`**, **`86.3%` within `±200 bp`**). On non-CTCF `H3K27ac+` enhancers (`n = 41`), error drops `898 bp → 332 bp` (`<=500 bp`: `34.1% → 73.2%`).
+- ***De novo* CTCF vs. non-CTCF anchor classification (`n = 297`, zero ChIP/sequence):** `footprint_sharp` **AUROC = `0.861`**, `footprint_peak_ratio` **AUROC = `0.846`**, `footprint_div_z` **AUROC = `0.786`**.
+- **Artifact QC (`1 kb` euchromatin vs. centromeric hotspot, zero blacklist):** `95.0%` (`207/218`) euchromatin `PASS`; `pileup_50bp_frac` AUROC = `0.775`, `same_strand_dev` AUROC = `0.739` (`0.820` combined).
 
 ## Verified `v0.1.0` Benchmarks (Apple Silicon, `-t 8`, Strict 1:1 Bipartite Matching)
 
