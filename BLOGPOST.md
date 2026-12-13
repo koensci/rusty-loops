@@ -146,17 +146,36 @@ To separate what the polymer-inspired 1D/OMP components contribute versus the lo
 
 ---
 
+## Beyond Bins: Base-Pair Super-Resolution, MNase Footprints, and Blacklist-Free QC (`rusty-loops refine`)
+
+Even a 1 kb contact matrix discards two pieces of information present in every Micro-C `.pairs` file: **exact base-pair MNase cleavage coordinates** and **read-pair strand orientation (`++`, `+-`, `-+`, `--`)**. Once any loop caller—`rusty-loops`, `rusty-hiccups`, `cooltools`, or `Mustache`—emits a BEDPE of `1–10 kb` loop calls, `rusty-loops refine` streams the raw `.pairs` / `.pairs.gz` / `.pairs.bgz` file once in **`O(n_anchors)` RAM** (zero dense chromosome arrays, zero per-line heap allocations, flat `1 kb` CSR lookup) to extract three base-pair features:
+
+![Base-pair Micro-C anchor super-resolution, strand-resolved MNase CTCF footprinting, and blacklist-free artifact QC](docs/figures/fig6_refine_footprint.png)
+
+1. **Base-pair anchor super-resolution (`summit1_bp`, `summit2_bp`):** For each loop anchor, `refine` combines the `10 bp` 1D distal (`|pos2 - pos1| >= 10 kb`) endpoint track with the loop's own 2D read KDE (`σ = 150 bp`)—weighting short-range `< 10 kb` loops by their 2D KDE so stray distal background reads never steal the summit. On ENCODE A673 Micro-C (`ENCFF446XQA.pairs.gz`, `12.18M` real cis pairs across `chr1:10–30 Mb` + `chr1:121.5–125.5 Mb`), single-motif `5 kb` CTCF anchor error drops from **`1,094 bp` (bin midpoint) → `21 bp` median** (**52× finer**, **`76.3%` within `±50 bp`**, **`84.2%` within `±100 bp`**, **`86.3%` within `±200 bp`**; `n = 190`, zero ChIP or sequence). On strictly CTCF-free `H3K27ac+` enhancers (`n = 34`), error drops `933 bp → 318 bp` (`≤ 500 bp`: `29.4% → 82.4%`). Passing `--replace-coords` optionally rewrites `start1..end2` to `[summit ± half_width]` (default `±100 bp`).
+2. **ChIP-free strand-resolved MNase footprinting (`footprint_sharp`, `footprint_peak_ratio`, `footprint_div_z`, `footprint_fwhm_bp`):** Because MNase digests DNA right up to the edges of bound protein complexes, distal Micro-C endpoints around CTCF form a sharp symmetric doublet: a **`−40 bp` (`−`-strand) wall** and a **`+40 bp` (`+`-strand) wall** flanking the protected `0 bp` zinc-finger dip, bounded by phased `±240 bp` nucleosomes (Panel A). Scoring wall-to-flank contrast and `−40 / +40 bp` strand divergence separates CTCF from non-CTCF `5 kb` loop anchors *de novo* (`n = 297`, `212` CTCF+) at **`footprint_sharp` AUROC = `0.861`**, **`footprint_peak_ratio` = `0.846`**, and **`footprint_div_z` = `0.786`** without ChIP-seq or motif scanning.
+3. **Blacklist-free 4-strand & sub-bin dispersion QC (`strand_chi2_p`, `same_strand_frac`, `min_iqr_bp`, `pileup_50bp_frac`, `qc_flag`):** True long-range cross-linked chromatin loops exhibit uniform `[++, +-, -+, --]` strand counts (exact $\chi^2_3$ test) and reads distributed across nucleosomes, whereas centromeric repeat mismapping and structural-variant junctions pile up into tight `50 bp` spikes with skewed strand ratios. Across `1,218` `1 kb` loops (`218` euchromatin vs. `1,000` unblacklisted centromeric hotspot calls), **`95.0%` (`207/218`)** of euchromatic loops `PASS`, while `pileup_50bp_frac` (**AUROC `0.775`**) and `|same_strand_frac − 0.5|` (**AUROC `0.739`**; **`0.826`** combined) flag repeat artifacts with zero external blacklist—running in **`0.60 s` / `8.8 MB` RSS** (`5 kb`) and **`0.62 s` / `15.1 MB` RSS** (`1 kb`, `~19–20M pairs/s`).
+
+*(Scope caveat: unlike the multi-dataset loop benchmarks above, `rusty-loops refine` has so far been validated on these two ENCODE A673 `chr1` slices (`12.18M` cis pairs) plus synthetic unit tests; multi-cell-line genome-wide benchmarking and non-MNase Hi-C characterization remain future work.)*
+
+---
+
 ## Honest Limitations & Practical Takeaway
 
 - **Use `rusty-hiccups`** if you want a fast, conservative 4-kernel HiCCUPS caller at `500 bp – 10 kb` or highest raw precision on targeted RCMC microcompartments.
 - **Use `rusty-loops 0.1.0`** if you want top-ranked `1 kb` Micro-C loops (`51.7%` matched-$K$ precision on independent non-Micro-C truth; `91%` matched-$K$ reproducibility on unseen RCMC loci), strong `1 kb`/`10 kb` TAD barriers, fast directional stripes, $P(s)$ loop-scale tracking, and whole-chromosome cohesin-dependence scores in one deterministic CPU pass.
-- **Open gaps for a future `v0.2`:** multi-resolution `1+2+5+10 kb` pooling to recover long-range `>250 kb` loops, variable-radius PSFs for broad `3–10 kb` RCMC squares, capture-aware normalization for `< 2 Mb` $\pi_{\mathrm{ext}}$ / `abs_loop_prob`, and breakpoint-stitching neo-loop callers (`EagleC` / `NeoLoopFinder`) for cancer rearrangements.
+- **Pipe either caller's BEDPE into `rusty-loops refine`** whenever you have Micro-C `.pairs.gz` files and want base-pair anchor coordinates, ChIP-free CTCF footprint scores, or blacklist-free repeat/mismapping QC.
+- **Open gaps for a future `v0.2`:** multi-resolution `1+2+5+10 kb` pooling to recover long-range `>250 kb` loops, variable-radius PSFs for broad `3–10 kb` RCMC squares, capture-aware normalization for `< 2 Mb` $\pi_{\mathrm{ext}}$ / `abs_loop_prob`, genome-wide multi-assay validation of `refine`, and breakpoint-stitching neo-loop callers (`EagleC` / `NeoLoopFinder`) for cancer rearrangements.
 
 ```bash
 cargo build --release
 ./target/release/rusty-loops sample.mcool::resolutions/1000 \
   -o loops.bedpe --barriers-out barriers.bed --stripes-out stripes.bed \
   --scaling-out scaling.tsv --sv-out sv_blocks.bedpe --max-dist 2000000 -t 8
+
+# Super-resolve any caller's BEDPE to base-pair summits + MNase footprints + QC
+./target/release/rusty-loops refine loops.bedpe contacts.pairs.gz \
+  -o loops.refined.bedpe -t 8 -v
 ```
 
 ---

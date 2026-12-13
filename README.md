@@ -70,11 +70,13 @@ Works on **any** BEDPE (`rusty-loops`, `rusty-hiccups`, `cooltools`, `Mustache`)
 - **Strand-resolved MNase footprint scores (ChIP-free):** `footprint_sharp{1,2}` (wall-to-flank log-ratio), `footprint_peak_ratio{1,2}` (`60 bp / 150 bp` concentration), `footprint_div_z{1,2}` (`-40 bp` `-`-strand / `+40 bp` `+`-strand divergent cut-wall z-score), `footprint_fwhm{1,2}_bp`.
 - **4-strand & sub-bin dispersion QC (blacklist-free):** `n_pairs`, `strand_chi2_p` (exact $\chi^2_3$ test of `[++, +-, -+, --]` uniformity), `same_strand_frac`, `min_iqr_bp`, `pileup_50bp_frac`, `qc_flag` (`PASS`, `LOW_READS`, `STRAND_SKEW`, `PILEUP_ARTIFACT`, `STRAND_AND_PILEUP`, `TRANS_SKIPPED`).
 
-**Verified on ENCODE A673 Micro-C (`ENCFF446XQA.pairs.gz`, `12.18M` real cis pairs across `chr1:10–30 Mb` + `chr1:121.5–125.5 Mb`):**
-- **Speed & RAM:** **`0.72 s`** wall time, **`8.8 MB`** peak RSS (`~17M pairs/s`; `0.68 s` / `14.9 MB` on `1,218` dense `1 kb` loops).
-- **Base-pair CTCF super-resolution (single-motif `5 kb` anchors, `n = 190`, zero ChIP/sequence):** median error drops from **`1,094 bp` (midpoint) → `21 bp`** (**52× finer**; **`76.3%` within `±50 bp`**, **`84.2%` within `±100 bp`**, **`86.3%` within `±200 bp`**). On non-CTCF `H3K27ac+` enhancers (`n = 41`), error drops `898 bp → 332 bp` (`<=500 bp`: `34.1% → 73.2%`).
+**Verified on ENCODE A673 Micro-C (`ENCFF446XQA.pairs.gz`, `12.18M` real cis pairs across `chr1:10–30 Mb` + `chr1:121.5–125.5 Mb`, see `docs/figures/fig6_refine_footprint.png`):**
+- **Speed & RAM:** **`0.60 s`** wall time, **`8.8 MB`** peak RSS (`~20M pairs/s`; `0.62 s` / `15.1 MB` on `1,218` dense `1 kb` loops).
+- **Base-pair CTCF super-resolution (single-motif `5 kb` anchors, `n = 190`, zero ChIP/sequence):** median error drops from **`1,094 bp` (midpoint) → `21 bp`** (**52× finer**; **`76.3%` within `±50 bp`**, **`84.2%` within `±100 bp`**, **`86.3%` within `±200 bp`**). On strictly CTCF-free `H3K27ac+` enhancers (`n = 34`), error drops `933 bp → 318 bp` (`<=500 bp`: `29.4% → 82.4%`).
 - ***De novo* CTCF vs. non-CTCF anchor classification (`n = 297`, zero ChIP/sequence):** `footprint_sharp` **AUROC = `0.861`**, `footprint_peak_ratio` **AUROC = `0.846`**, `footprint_div_z` **AUROC = `0.786`**.
-- **Artifact QC (`1 kb` euchromatin vs. centromeric hotspot, zero blacklist):** `95.0%` (`207/218`) euchromatin `PASS`; `pileup_50bp_frac` AUROC = `0.775`, `same_strand_dev` AUROC = `0.739` (`0.820` combined).
+- **Artifact QC (`1 kb` euchromatin vs. centromeric hotspot, zero blacklist):** `95.0%` (`207/218`) euchromatin `PASS`; `pileup_50bp_frac` AUROC = `0.775`, `same_strand_dev` AUROC = `0.739` (`0.826` combined).
+
+Key CLI options (`rusty-loops refine --help`): `--min-dist-1d` (default `10000` bp), `--loop-pad` (auto: `0` for `>=4 kb` anchors, `1000` for `<4 kb`, clamped disjoint on close cis loops), `--smooth-sigma-bp` (default `150.0`), `--replace-coords`, `--footprint-half-width` (default `100` bp), `-o -` (stdout), `-t` (threads, bit-deterministic).
 
 ## Verified `v0.1.0` Benchmarks (Apple Silicon, `-t 8`, Strict 1:1 Bipartite Matching)
 
