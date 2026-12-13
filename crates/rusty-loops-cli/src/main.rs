@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -191,6 +191,54 @@ struct Cli {
     verbose: bool,
 }
 
+fn canonicalize_target_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let fname = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let c_parent = std::fs::canonicalize(parent).ok()?;
+    Some(c_parent.join(fname))
+}
+
+fn validate_refine_output_path(output: &Path, inputs: &[&Path]) -> Result<()> {
+    if output.as_os_str() == "-" {
+        return Ok(());
+    }
+    if output.is_dir() {
+        bail!(
+            "Output path '{}' is a directory, not a file",
+            output.display()
+        );
+    }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        bail!(
+            "Output parent directory '{}' does not exist",
+            parent.display()
+        );
+    }
+    if let Some(out_canon) = canonicalize_target_path(output) {
+        for inp in inputs {
+            if let Ok(inp_canon) = std::fs::canonicalize(inp)
+                && out_canon == inp_canon
+            {
+                bail!(
+                    "Output path '{}' resolves to the same file as input '{}'; refusing to overwrite input in place",
+                    output.display(),
+                    inp.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_refine(args: &RefineArgs) -> Result<()> {
     let level = if args.verbose { "info" } else { "warn" };
     tracing_subscriber::fmt()
@@ -226,15 +274,10 @@ fn run_refine(args: &RefineArgs) -> Result<()> {
         bail!("--loop-pad ({pad}) must be <= {MAX_LOOP_PAD_BP} bp");
     }
 
-    // Validate/create output file before streaming potentially billions of pairs.
-    let mut out_file = if args.output.as_os_str() != "-" {
-        Some(
-            File::create(&args.output)
-                .with_context(|| format!("Failed to create output '{}'", args.output.display()))?,
-        )
-    } else {
-        None
-    };
+    // Validate output path up front (refuse in-place input overwrite or missing parent dir),
+    // but defer creating/truncating the file until refinement succeeds so errors never leave
+    // behind a 0-byte truncated file.
+    validate_refine_output_path(&args.output, &[&args.bedpe, &args.pairs])?;
 
     let t0 = Instant::now();
     let cfg = RefineConfig {
@@ -247,7 +290,9 @@ fn run_refine(args: &RefineArgs) -> Result<()> {
     };
 
     let out = refine_loops_from_pairs(&args.bedpe, &args.pairs, &cfg)?;
-    if let Some(f) = out_file.take() {
+    if args.output.as_os_str() != "-" {
+        let f = File::create(&args.output)
+            .with_context(|| format!("Failed to create output '{}'", args.output.display()))?;
         let mut w = BufWriter::new(f);
         write_refined_bedpe(&mut w, &out, &cfg)?;
         w.flush()?;
@@ -592,5 +637,31 @@ mod tests {
             }
             None => panic!("expected Refine subcommand"),
         }
+    }
+
+    #[test]
+    fn validate_refine_output_rejects_input_aliasing_and_bad_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "rusty_loops_cli_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let bedpe = base.join("loops.bedpe");
+        let pairs = base.join("contacts.pairs");
+        let fresh_out = base.join("refined.bedpe");
+        std::fs::write(&bedpe, "chr1\t1000\t2000\tchr1\t20000\t21000\n").unwrap();
+        std::fs::write(&pairs, "").unwrap();
+
+        assert!(validate_refine_output_path(&bedpe, &[&bedpe, &pairs]).is_err());
+        assert!(validate_refine_output_path(&pairs, &[&bedpe, &pairs]).is_err());
+        assert!(validate_refine_output_path(&base, &[&bedpe, &pairs]).is_err());
+        assert!(
+            validate_refine_output_path(&base.join("missing_dir/out.bedpe"), &[&bedpe, &pairs])
+                .is_err()
+        );
+        assert!(validate_refine_output_path(&fresh_out, &[&bedpe, &pairs]).is_ok());
+        assert!(validate_refine_output_path(Path::new("-"), &[&bedpe, &pairs]).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

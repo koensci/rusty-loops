@@ -38,6 +38,8 @@ const COARSE_STRIDE: u64 = 1u64 << COARSE_SHIFT;
 pub const MAX_INPUT_ANCHOR_WIDTH_BP: u64 = 50_000;
 /// Hard safety cap on `--loop-pad` (bp).
 pub const MAX_LOOP_PAD_BP: u64 = 20_000;
+/// Hard safety cap on BEDPE coordinate magnitude (4 Gb) to bound coarse lookup tables.
+pub const MAX_COORD_BP: u64 = 4_000_000_000;
 
 #[derive(Debug, Error)]
 pub enum RefineError {
@@ -118,6 +120,23 @@ pub struct AnchorFootprint {
     pub fwhm_bp: u64,
 }
 
+impl AnchorFootprint {
+    /// Fallback footprint for zero-coverage, out-of-bounds, or `TRANS_SKIPPED` anchors.
+    /// Reports full anchor width for `fwhm_bp` so downstream sharp-footprint filters
+    /// (`fwhm_bp <= 300`) never mistake unmeasured anchors for sharp CTCF peaks.
+    #[inline]
+    pub fn fallback(anc_start: u64, anc_end: u64) -> Self {
+        let width = anc_end.saturating_sub(anc_start);
+        Self {
+            summit_bp: anc_start.saturating_add(width / 2),
+            sharp: 0.0,
+            peak_ratio: 0.0,
+            div_z: 0.0,
+            fwhm_bp: width,
+        }
+    }
+}
+
 /// Loop-level 4-strand orientation and sub-bin spatial dispersion QC.
 #[derive(Debug, Clone, Copy)]
 pub struct LoopRefinement {
@@ -149,8 +168,11 @@ pub struct RefineOutput {
 /// `S_3(x) = erfc(sqrt(x / 2)) + sqrt(2 * x / pi) * exp(-x / 2)`.
 #[inline]
 pub fn chi2_df3_sf(x: f64) -> f64 {
-    if !x.is_finite() || x <= 0.0 {
+    if x.is_nan() || x <= 0.0 {
         return 1.0;
+    }
+    if x > 1_500.0 {
+        return 0.0;
     }
     let root = (0.5 * x).sqrt();
     let tail = erfc_pos(root) + (2.0 * x / std::f64::consts::PI).sqrt() * (-0.5 * x).exp();
@@ -214,6 +236,13 @@ pub fn read_loops_bedpe(path: &Path) -> Result<(Vec<String>, Vec<InputLoop>), Re
             return Err(RefineError::InvalidBedpe(format!(
                 "line {}: zero or negative anchor width ({s1}..{e1}, {s2}..{e2})",
                 line_no + 1
+            )));
+        }
+        if e1 > MAX_COORD_BP || e2 > MAX_COORD_BP {
+            return Err(RefineError::InvalidBedpe(format!(
+                "line {}: coordinate exceeds maximum supported {} bp ({e1}, {e2})",
+                line_no + 1,
+                MAX_COORD_BP
             )));
         }
         if e1 - s1 > MAX_INPUT_ANCHOR_WIDTH_BP || e2 - s2 > MAX_INPUT_ANCHOR_WIDTH_BP {
@@ -562,7 +591,7 @@ fn parse_strand_bytes(bytes: &[u8]) -> Option<bool> {
 
 fn gaussian_smooth_1d(src: &[f64], sigma_bins: f64) -> Vec<f64> {
     let n = src.len();
-    if n == 0 || sigma_bins <= 1e-6 {
+    if n == 0 || !sigma_bins.is_finite() || sigma_bins <= 1e-6 {
         return src.to_vec();
     }
     let rad = ((3.5 * sigma_bins).ceil() as usize).min(n);
@@ -647,6 +676,7 @@ fn max_50bp_pileup_frac(hist: &[u32], total: u32) -> f64 {
 }
 
 /// Compute super-resolved summit and strand-resolved MNase footprint features for one anchor.
+#[allow(clippy::too_many_arguments)]
 fn refine_single_anchor(
     reg: &AnchorRegion,
     anc_start: u64,
@@ -654,15 +684,13 @@ fn refine_single_anchor(
     loop_q_start: u64,
     loop_hist: &[u32],
     loop_n_pairs: u32,
+    is_short_range: bool,
     cfg: &RefineConfig,
 ) -> AnchorFootprint {
     let default_mid = anc_start + (anc_end - anc_start) / 2;
     let reg_len = reg.n_bins();
     if reg_len == 0 || anc_start < reg.start_bp || anc_end > reg.end_bp {
-        return AnchorFootprint {
-            summit_bp: default_mid,
-            ..Default::default()
-        };
+        return AnchorFootprint::fallback(anc_start, anc_end);
     }
 
     // Extract padded slice [anc_start - 500, anc_end + 500] from the region, aligned strictly to
@@ -673,10 +701,7 @@ fn refine_single_anchor(
     let rb1 = (((win_end - reg.start_bp).div_ceil(HIST_STEP_BP)) as usize).min(reg_len);
     let wlen = rb1.saturating_sub(rb0);
     if wlen == 0 {
-        return AnchorFootprint {
-            summit_bp: default_mid,
-            ..Default::default()
-        };
+        return AnchorFootprint::fallback(anc_start, anc_end);
     }
     let actual_win_start = reg.start_bp + (rb0 as u64) * HIST_STEP_BP;
 
@@ -689,10 +714,7 @@ fn refine_single_anchor(
     }
 
     if d10_sum == 0.0 && loop_n_pairs == 0 {
-        return AnchorFootprint {
-            summit_bp: default_mid,
-            ..Default::default()
-        };
+        return AnchorFootprint::fallback(anc_start, anc_end);
     }
 
     let tr_150 = gaussian_smooth_1d(&d10, cfg.smooth_sigma_bp / (HIST_STEP_BP as f64));
@@ -702,10 +724,7 @@ fn refine_single_anchor(
     let ab0 = (anc_start.saturating_sub(actual_win_start) / HIST_STEP_BP) as usize;
     let ab1 = ((anc_end.saturating_sub(actual_win_start).div_ceil(HIST_STEP_BP)) as usize).min(wlen);
     if ab0 >= ab1 {
-        return AnchorFootprint {
-            summit_bp: default_mid,
-            ..Default::default()
-        };
+        return AnchorFootprint::fallback(anc_start, anc_end);
     }
 
     let use_loop_kde = loop_n_pairs >= 3 && !loop_hist.is_empty();
@@ -730,10 +749,13 @@ fn refine_single_anchor(
             } else {
                 0.0
             };
-            if max_s1d_in_anc > 0.0 {
+            if is_short_range {
+                // Short-range (< min_dist_1d_bp) loop pairs do not enter the 1D distal track;
+                // rank primarily by 2D loop KDE so stray distal reads cannot zero out the summit.
+                (1.0 + skde).ln() * (1.5 + s1d).ln()
+            } else if max_s1d_in_anc > 0.0 {
                 (1.0 + s1d).ln() * (1.5 + skde).ln()
             } else {
-                // Short-range (< min_dist_1d) or sparse 1D locus: rank directly by 2D loop KDE!
                 skde
             }
         } else {
@@ -755,12 +777,13 @@ fn refine_single_anchor(
 
     // Fine-center within ±60 bp (6 bins) on the (-40/+40 bp) divergent MNase cut-wall doublet
     // for strand-resolved footprint scoring without perturbing the smooth summit_bp.
+    // Only shift away from `g_pk` when a strictly positive divergent doublet (`dbl > 0.0`) exists.
     let g_pk = rb0 + best_k;
     let dbl_lo = g_pk.saturating_sub(6).max(rb0 + 7);
     let dbl_hi = (g_pk + 6).min(rb1.saturating_sub(8));
     let mut c = g_pk;
     if dbl_lo <= dbl_hi {
-        let mut best_dbl = f64::NEG_INFINITY;
+        let mut best_dbl = 0.0f64;
         for cand in dbl_lo..=dbl_hi {
             let lm: f64 = reg.cov_minus_dist[cand - 7..cand - 1]
                 .iter()
@@ -840,7 +863,7 @@ fn refine_single_anchor(
         };
         (sharp, div_z, peak_ratio, fwhm_bp)
     } else {
-        (0.0, 0.0, 1.0, anc_end - anc_start)
+        (0.0, 0.0, 0.0, anc_end - anc_start)
     };
 
     AnchorFootprint {
@@ -858,6 +881,29 @@ pub fn refine_loops_from_pairs(
     pairs_path: &Path,
     cfg: &RefineConfig,
 ) -> Result<RefineOutput, RefineError> {
+    if !cfg.smooth_sigma_bp.is_finite()
+        || cfg.smooth_sigma_bp <= 0.0
+        || cfg.smooth_sigma_bp > 5_000.0
+    {
+        return Err(RefineError::InvalidBedpe(format!(
+            "smooth_sigma_bp ({}) must be finite and in (0, 5000]",
+            cfg.smooth_sigma_bp
+        )));
+    }
+    if !cfg.narrow_sigma_bp.is_finite()
+        || cfg.narrow_sigma_bp <= 0.0
+        || cfg.narrow_sigma_bp > 5_000.0
+    {
+        return Err(RefineError::InvalidBedpe(format!(
+            "narrow_sigma_bp ({}) must be finite and in (0, 5000]",
+            cfg.narrow_sigma_bp
+        )));
+    }
+    if cfg.replace_coords && cfg.footprint_half_width_bp == 0 {
+        return Err(RefineError::InvalidBedpe(
+            "footprint_half_width_bp must be >= 1 when replace_coords is true".into(),
+        ));
+    }
     if let Some(pad) = cfg.loop_pad_bp
         && pad > MAX_LOOP_PAD_BP
     {
@@ -898,9 +944,18 @@ pub fn refine_loops_from_pairs(
             .loop_pad_bp
             .unwrap_or_else(|| if e2 - s2 >= 4_000 { 0 } else { 1_000 });
         let q1_s = s1.saturating_sub(pad1);
-        let q1_e = e1.saturating_add(pad1);
-        let q2_s = s2.saturating_sub(pad2);
         let q2_e = e2.saturating_add(pad2);
+        // Keep padded query boxes strictly disjoint when input anchors are non-overlapping
+        // (`e1 <= s2`) so close cis loops never admit `<1 kb` self-ligation/mononucleosome reads.
+        let (q1_e, q2_s) = if e1 <= s2 {
+            let mid = e1 + (s2 - e1) / 2;
+            (
+                e1.saturating_add(pad1).min(mid),
+                s2.saturating_sub(pad2).max(mid),
+            )
+        } else {
+            (e1.saturating_add(pad1), s2.saturating_sub(pad2))
+        };
 
         raw_intervals[chrom_id].push((
             q1_s.saturating_sub(REGION_PAD_BP),
@@ -931,14 +986,8 @@ pub fn refine_loops_from_pairs(
             .into_iter()
             .map(|lp| {
                 let r = LoopRefinement {
-                    anchor1: AnchorFootprint {
-                        summit_bp: lp.start1 + (lp.end1 - lp.start1) / 2,
-                        ..Default::default()
-                    },
-                    anchor2: AnchorFootprint {
-                        summit_bp: lp.start2 + (lp.end2 - lp.start2) / 2,
-                        ..Default::default()
-                    },
+                    anchor1: AnchorFootprint::fallback(lp.start1, lp.end1),
+                    anchor2: AnchorFootprint::fallback(lp.start2, lp.end2),
                     n_pairs: 0,
                     n_stranded_pairs: 0,
                     strand_counts: [0; 4],
@@ -1262,6 +1311,10 @@ pub fn refine_loops_from_pairs(
             let n_pairs = lp.n_pairs;
             let n_stranded = lp.n_stranded_pairs;
 
+            let mid1 = lp.s1 + (lp.e1 - lp.s1) / 2;
+            let mid2 = lp.s2 + (lp.e2 - lp.s2) / 2;
+            let is_short_range = mid2.saturating_sub(mid1) < cfg.min_dist_1d_bp;
+
             let fp1 = refine_single_anchor(
                 &ci.regions[lp.reg1],
                 lp.s1,
@@ -1269,6 +1322,7 @@ pub fn refine_loops_from_pairs(
                 lp.q1_s,
                 &lp.hist1,
                 n_pairs,
+                is_short_range,
                 cfg,
             );
             let fp2 = refine_single_anchor(
@@ -1278,15 +1332,17 @@ pub fn refine_loops_from_pairs(
                 lp.q2_s,
                 &lp.hist2,
                 n_pairs,
+                is_short_range,
                 cfg,
             );
             let (anchor1, anchor2) = if lp.swapped { (fp2, fp1) } else { (fp1, fp2) };
 
+            let min_qc = cfg.min_qc_pairs.max(1);
             let (strand_chi2_p, same_strand_frac, min_iqr_bp, pileup_50bp_frac, qc_flag) =
-                if n_pairs < cfg.min_qc_pairs {
+                if n_pairs < min_qc {
                     (1.0, 0.5, 0.0, 0.0, "LOW_READS")
                 } else {
-                    let (pval, same_frac, bad_strand) = if n_stranded >= cfg.min_qc_pairs {
+                    let (pval, same_frac, bad_strand) = if n_stranded >= min_qc {
                         let ns = n_stranded as f64;
                         let exp = ns * 0.25;
                         let chi2_stat: f64 = lp
@@ -1350,14 +1406,8 @@ pub fn refine_loops_from_pairs(
     let mut out_loops = Vec::with_capacity(input_loops.len());
     for (lp, r_opt) in input_loops.into_iter().zip(ref_by_orig) {
         let r = r_opt.unwrap_or_else(|| LoopRefinement {
-            anchor1: AnchorFootprint {
-                summit_bp: lp.start1 + (lp.end1 - lp.start1) / 2,
-                ..Default::default()
-            },
-            anchor2: AnchorFootprint {
-                summit_bp: lp.start2 + (lp.end2 - lp.start2) / 2,
-                ..Default::default()
-            },
+            anchor1: AnchorFootprint::fallback(lp.start1, lp.end1),
+            anchor2: AnchorFootprint::fallback(lp.start2, lp.end2),
             n_pairs: 0,
             n_stranded_pairs: 0,
             strand_counts: [0; 4],
@@ -1444,6 +1494,11 @@ mod tests {
     #[test]
     fn chi2_df3_sf_matches_known_quantiles() {
         assert!((chi2_df3_sf(0.0) - 1.0).abs() < 1e-12);
+        assert!((chi2_df3_sf(-5.0) - 1.0).abs() < 1e-12);
+        assert!((chi2_df3_sf(f64::NAN) - 1.0).abs() < 1e-12);
+        assert!((chi2_df3_sf(f64::NEG_INFINITY) - 1.0).abs() < 1e-12);
+        assert_eq!(chi2_df3_sf(f64::INFINITY), 0.0);
+        assert_eq!(chi2_df3_sf(1e308), 0.0);
         assert!((chi2_df3_sf(7.8147279) - 0.05).abs() < 1e-4);
         assert!((chi2_df3_sf(11.3448667) - 0.01).abs() < 1e-4);
         assert!((chi2_df3_sf(16.2662362) - 0.001).abs() < 1e-4);
@@ -1637,6 +1692,8 @@ mod tests {
 
         let r1 = &out.loops[1].1;
         assert_eq!(r1.qc_flag, "TRANS_SKIPPED");
+        assert_eq!(r1.anchor1.fwhm_bp, 5_000);
+        assert_eq!(r1.anchor2.fwhm_bp, 5_000);
 
         // Verify empty 7th column does NOT misalign output TSV column counts!
         let mut buf = Vec::new();
@@ -1646,5 +1703,244 @@ mod tests {
         let hdr_cols = lines[0].split('\t').count();
         assert_eq!(lines[1].split('\t').count(), hdr_cols);
         assert_eq!(lines[2].split('\t').count(), hdr_cols);
+    }
+
+    #[test]
+    fn close_cis_loop_keeps_padded_boxes_disjoint_and_short_range_ignores_stray_distal() {
+        let dir = tempfile::tempdir().unwrap();
+        let bedpe = dir.path().join("close.bedpe");
+        let pairs = dir.path().join("close.pairs");
+
+        // Loop 1: 2 kb separation (100000..101000 <-> 102000..103000), default pad=1000 would
+        // overlap [101000, 102000) without disjoint midpoint clamping at 101500.
+        // Loop 2: 5 kb short-range loop (200000..203000 <-> 205000..208000) with a stray distal
+        // read at 200200 while the true 2D loop summit sits at 202400 <-> 207400.
+        // Loop 3: zero-read loop (must report full width FWHM, never 0, even if min_qc_pairs == 0).
+        std::fs::write(
+            &bedpe,
+            "chr1\t100000\t101000\tchr1\t102000\t103000\n\
+             chr1\t200000\t203000\tchr1\t205000\t208000\n\
+             chr1\t300000\t305000\tchr1\t400000\t405000\n",
+        )
+        .unwrap();
+
+        let mut ptxt = String::from(
+            "## pairs format v1.0\n#columns: readID chr1 pos1 chr2 pos2 strand1 strand2\n",
+        );
+        // 20 true balanced loop pairs spanning ~720 bp across 100100..100850 <-> 102100..102850
+        let strands = [("+", "+"), ("+", "-"), ("-", "+"), ("-", "-")];
+        for k in 0..20u64 {
+            let (s1, s2) = strands[(k % 4) as usize];
+            ptxt.push_str(&format!(
+                "true_{k}\tchr1\t{}\tchr1\t{}\t{s1}\t{s2}\n",
+                100_100 + (k % 10) * 80,
+                102_100 + (k % 10) * 80
+            ));
+        }
+        // 200 short ~150 bp mononucleosome `+-` reads inside the inter-anchor gap [101100, 101400)
+        // and [101600, 101900) — MUST NOT contaminate Loop 1!
+        for k in 0..100u64 {
+            ptxt.push_str(&format!(
+                "mono_l_{k}\tchr1\t{}\tchr1\t{}\t+\t-\n",
+                101_100 + k,
+                101_250 + k
+            ));
+            ptxt.push_str(&format!(
+                "mono_r_{k}\tchr1\t{}\tchr1\t{}\t+\t-\n",
+                101_600 + k,
+                101_750 + k
+            ));
+        }
+        // Stray distal background reads near the left edge of Loop 2 anchor1 (200200) and anchor2 (205200)
+        for k in 0..3u64 {
+            ptxt.push_str(&format!(
+                "stray1_{k}\tchr1\t{}\tchr1\t{}\t+\t-\n",
+                200_200 + k * 5,
+                250_000 + k * 5
+            ));
+            ptxt.push_str(&format!(
+                "stray2_{k}\tchr1\t{}\tchr1\t{}\t+\t-\n",
+                205_200 + k * 5,
+                260_000 + k * 5
+            ));
+        }
+        // 40 true short-range 2D loop pairs concentrated at 202400 <-> 207400
+        for k in 0..40u64 {
+            let (s1, s2) = strands[(k % 4) as usize];
+            let d1 = ((k * 31) % 300) as i64 - 150;
+            let d2 = ((k * 47) % 300) as i64 - 150;
+            ptxt.push_str(&format!(
+                "sr_{k}\tchr1\t{}\tchr1\t{}\t{s1}\t{s2}\n",
+                (202_400i64 + d1) as u64,
+                (207_400i64 + d2) as u64
+            ));
+        }
+        std::fs::write(&pairs, ptxt).unwrap();
+
+        let cfg = RefineConfig {
+            min_qc_pairs: 0, // also verifies min_qc_pairs = 0 guard (clamped to >= 1)
+            ..RefineConfig::default()
+        };
+        let out = refine_loops_from_pairs(&bedpe, &pairs, &cfg).unwrap();
+
+        let r0 = &out.loops[0].1;
+        assert_eq!(r0.n_pairs, 20, "mononucleosome reads leaked into close cis loop");
+        assert!((r0.same_strand_frac - 0.5).abs() < 1e-9);
+        assert_eq!(r0.qc_flag, "PASS");
+
+        let r1 = &out.loops[1].1;
+        assert!(
+            r1.anchor1.summit_bp.abs_diff(202_400) < 200,
+            "short-range anchor1 summit {} stolen by stray distal read",
+            r1.anchor1.summit_bp
+        );
+        assert!(
+            r1.anchor2.summit_bp.abs_diff(207_400) < 200,
+            "short-range anchor2 summit {} stolen by stray distal read",
+            r1.anchor2.summit_bp
+        );
+
+        let r2 = &out.loops[2].1;
+        assert_eq!(r2.n_pairs, 0);
+        assert_eq!(r2.qc_flag, "LOW_READS");
+        assert_eq!(r2.anchor1.fwhm_bp, 5_000);
+        assert_eq!(r2.anchor2.fwhm_bp, 5_000);
+        assert!(!r2.strand_chi2_p.is_nan());
+    }
+
+    #[test]
+    fn unstranded_4col_no_left_shift_and_ensembl_6col_and_swapped_inputs_and_multimember_bgzf() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Unbounded coordinate rejection (prevents OOM in ChromIndex).
+        let huge_bedpe = dir.path().join("huge.bedpe");
+        std::fs::write(&huge_bedpe, "chr1\t999999999900\t999999999999\tchr1\t1000000000100\t1000000000200\n").unwrap();
+        let dummy_pairs = dir.path().join("dummy.pairs");
+        std::fs::write(&dummy_pairs, "").unwrap();
+        assert!(refine_loops_from_pairs(&huge_bedpe, &dummy_pairs, &RefineConfig::default()).is_err());
+
+        // 2. Headerless 4-column unstranded `.pairs`: sharp distal peak at 52_500 must NOT
+        //    shift left by -60 bp during doublet fine-centering (peak_ratio stays well above 1.0).
+        let bedpe4 = dir.path().join("unstranded.bedpe");
+        let pairs4 = dir.path().join("unstranded.pairs");
+        std::fs::write(&bedpe4, "1\t50000\t55000\t1\t150000\t155000\n").unwrap();
+        let mut p4 = String::new();
+        for k in 0..80u64 {
+            // Symmetric sharp peak centered at 52_500 and 152_500
+            let off = (k % 5) as i64 * 10 - 20;
+            p4.push_str(&format!(
+                "1\t{}\t1\t{}\n",
+                (52_500i64 + off) as u64,
+                (152_500i64 + off) as u64
+            ));
+        }
+        std::fs::write(&pairs4, p4).unwrap();
+        let out4 = refine_loops_from_pairs(&bedpe4, &pairs4, &RefineConfig::default()).unwrap();
+        let u0 = &out4.loops[0].1;
+        assert_eq!(u0.n_pairs, 80);
+        assert_eq!(u0.n_stranded_pairs, 0);
+        assert_eq!(u0.anchor1.div_z, 0.0);
+        assert!(
+            u0.anchor1.peak_ratio > 1.8,
+            "unstranded peak_ratio {} dropped (likely -60 bp doublet shift)",
+            u0.anchor1.peak_ratio
+        );
+        assert!(u0.anchor1.summit_bp.abs_diff(52_500) <= 20);
+
+        // 3. Unsorted cis `.pairs` (pos1 > pos2), reverse-ordered BEDPE anchors (start1 > start2),
+        //    near-zero anchor with --replace-coords clamping, headerless 6-col Ensembl chrom `1`,
+        //    concatenated multi-member gzip (BGZF), and 1-thread vs 4-thread bit-determinism.
+        let bedpe_sw = dir.path().join("swapped.bedpe");
+        let pairs_bgz = dir.path().join("multi.pairs.gz");
+        // Row 0: reverse-ordered anchors (200000..205000 <-> 100000..105000)
+        // Row 1: near-0 anchor (0..2000 <-> 50000..52000) to test saturating_sub on --replace-coords
+        // Row 2: trans row preserved verbatim under --replace-coords
+        std::fs::write(
+            &bedpe_sw,
+            "1\t200000\t205000\t1\t100000\t105000\trev_cis\n\
+             1\t0\t2000\t1\t50000\t52000\tnear_zero\n\
+             1\t10000\t15000\t2\t20000\t25000\ttrans_keep\n",
+        )
+        .unwrap();
+
+        // Build concatenated 2-member gzip (BGZF-style) with headerless 6-column Ensembl lines
+        // where pos1 > pos2 on cis pairs (verifying s1/s2 swap together with p1/p2).
+        let mut raw_gz = Vec::new();
+        {
+            let mut m1 = GzEncoder::new(&mut raw_gz, Compression::fast());
+            // CTCF doublet at 101_400 and 203_600 written with pos1 > pos2 (swapped order!)
+            for k in 0..40u64 {
+                let jitter = (k % 3) * 5;
+                // Left wall of 101_400 has `-` strand; written as (pos1=150_000 +, pos2=101_360 -)
+                writeln!(m1, "1\t{}\t1\t{}\t+\t-", 150_000 + k * 10, 101_360 + jitter).unwrap();
+                // Right wall of 101_400 has `+` strand; written as (pos1=155_000 -, pos2=101_430 +)
+                writeln!(m1, "1\t{}\t1\t{}\t-\t+", 155_000 + k * 10, 101_430 + jitter).unwrap();
+                // Left wall of 203_600 has `-` strand; written as (pos1=203_560 -, pos2=160_000 +)
+                writeln!(m1, "1\t{}\t1\t{}\t-\t+", 203_560 + jitter, 160_000 + k * 10).unwrap();
+                // Right wall of 203_600 has `+` strand; written as (pos1=203_630 +, pos2=165_000 -)
+                writeln!(m1, "1\t{}\t1\t{}\t+\t-", 203_630 + jitter, 165_000 + k * 10).unwrap();
+            }
+            m1.finish().unwrap();
+        }
+        {
+            let mut m2 = GzEncoder::new(&mut raw_gz, Compression::fast());
+            // 20 loop pairs between 203_600 and 101_400 spanning ~675 bp, written in pos1 > pos2
+            // order, all `+-` after swapping (which means written as `-+` when pos1 > pos2!).
+            for k in 0..20u64 {
+                let off = (k % 10) * 75;
+                writeln!(m2, "1\t{}\t1\t{}\t-\t+", 203_250 + off, 101_050 + off).unwrap();
+            }
+            // Near-zero peak at bp 30 <-> 51_000
+            for k in 0..10u64 {
+                writeln!(m2, "1\t{}\t1\t{}\t+\t-", 51_000 + k * 20, 20 + (k % 3) * 5).unwrap();
+            }
+            m2.finish().unwrap();
+        }
+        std::fs::write(&pairs_bgz, raw_gz).unwrap();
+
+        let cfg_rc = RefineConfig {
+            replace_coords: true,
+            footprint_half_width_bp: 100,
+            ..RefineConfig::default()
+        };
+        let out_a = refine_loops_from_pairs(&bedpe_sw, &pairs_bgz, &cfg_rc).unwrap();
+        // Verify bit-determinism across explicit 1-thread vs 4-thread Rayon pools.
+        let out_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| refine_loops_from_pairs(&bedpe_sw, &pairs_bgz, &cfg_rc).unwrap());
+        let out_4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| refine_loops_from_pairs(&bedpe_sw, &pairs_bgz, &cfg_rc).unwrap());
+
+        let mut txt_1 = Vec::new();
+        let mut txt_4 = Vec::new();
+        write_refined_bedpe(&mut txt_1, &out_1, &cfg_rc).unwrap();
+        write_refined_bedpe(&mut txt_4, &out_4, &cfg_rc).unwrap();
+        assert_eq!(txt_1, txt_4, "1-thread and 4-thread outputs must be bit-identical");
+
+        // Row 0 had reversed BEDPE anchors (200k..205k, 100k..105k), so anchor1 must be ~203_600
+        // and anchor2 must be ~101_400; both must have strong positive div_z after (p1,p2)/(s1,s2) swap!
+        let sw0 = &out_a.loops[0].1;
+        assert!(sw0.anchor1.summit_bp.abs_diff(203_600) <= 30);
+        assert!(sw0.anchor2.summit_bp.abs_diff(101_400) <= 30);
+        assert!(sw0.anchor1.div_z > 4.0, "div_z1={} after pos1>pos2 swap", sw0.anchor1.div_z);
+        assert!(sw0.anchor2.div_z > 4.0, "div_z2={} after pos1>pos2 swap", sw0.anchor2.div_z);
+        // Written as pos1>pos2 `-+`, which swaps to `+-` (index 1)!
+        assert_eq!(sw0.strand_counts, [0, 20, 0, 0]);
+        assert_eq!(sw0.qc_flag, "STRAND_SKEW");
+
+        // Check --replace-coords clamping near 0 and preserving TRANS_SKIPPED coordinates verbatim.
+        let rendered = String::from_utf8(txt_1).unwrap();
+        let lines: Vec<&str> = rendered.lines().collect();
+        let near0_cols: Vec<&str> = lines[2].split('\t').collect();
+        assert_eq!(near0_cols[1], "0");
+        assert!(near0_cols[2].parse::<u64>().unwrap() > 0);
+        let trans_cols: Vec<&str> = lines[3].split('\t').collect();
+        assert_eq!(&trans_cols[0..6], &["1", "10000", "15000", "2", "20000", "25000"]);
+        assert_eq!(*trans_cols.last().unwrap(), "TRANS_SKIPPED");
     }
 }

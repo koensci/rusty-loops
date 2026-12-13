@@ -28,7 +28,7 @@ cargo build --release
 ./target/release/rusty-loops refine loops.bedpe contacts.pairs.gz \
   --replace-coords --footprint-half-width 100 -o loops.200bp.bedpe
 
-# Run unit & property tests (42 tests, incl. correlated-NB null calibration & refine super-resolution)
+# Run unit & property tests (45 tests, incl. correlated-NB null calibration & refine super-resolution)
 cargo test --workspace
 
 # Run the synthetic 3D off-lattice Langevin polymer sanity check
