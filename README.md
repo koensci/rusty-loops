@@ -19,7 +19,16 @@ cargo build --release
   --sv-out sv_blocks.bedpe \
   --max-dist 2000000 -t 8 -v
 
-# Run unit & property tests (38 tests, incl. 5-regime correlated-NB null calibration)
+# Super-resolve any 1–10 kb loop BEDPE to base-pair summits, score strand-resolved
+# MNase footprints, and run 4-strand / spatial dispersion artifact QC from `.pairs.gz`
+./target/release/rusty-loops refine loops.bedpe contacts.pairs.gz \
+  -o loops.refined.bedpe -t 8 -v
+
+# Optionally replace BEDPE anchor intervals with `[summit - 100, summit + 100]`
+./target/release/rusty-loops refine loops.bedpe contacts.pairs.gz \
+  --replace-coords --footprint-half-width 100 -o loops.200bp.bedpe
+
+# Run unit & property tests (41 tests, incl. correlated-NB null calibration & refine super-resolution)
 cargo test --workspace
 
 # Run the synthetic 3D off-lattice Langevin polymer sanity check
@@ -50,7 +59,22 @@ cargo run --release --example polymer3d_bench
   - `model1d` & `caller`: `5 kb → fine` multigrid 1D solver using deterministic slabs, `P_0(s)`, adjacent-diagonal NB overdispersion $\phi(d)$, L1 directional barriers $(\tau_L, \tau_R)$, decoupled `poly_rate`-normalized sliding-diamond insulation barriers (`--barriers-out`, Li thresholding), directional stripes $(\gamma_+, \gamma_-)$ with focal-dot halo dilation and `O(1)` transverse ridge contrast, golden-section processivity $\lambda$, and damped NB-Sinkhorn visibility.
   - `psf` & `deconvolve`: Rouse Brownian-bridge PSF, Butler lattice-corrected Lugannani–Rice NB saddlepoint, distance-stratified genomic-control `TauProfile`, fixed `2 kb` physical-grid `M_eff` (decoupled from `--lp-bp`) with conservative two-stage streaming BH-FDR, `50 kb` SV quarantine, parallel connected-component OMP with `±1`-bin snapping, exact NB-zero 1-bin spike filter, post-OMP hybrid 2D local pedestal (7-of-8 trimmed Donut + interior Lower-Left `LL` + 4-axis ridge guard), converged profile leave-one-tether-out LRT, fixed-prior ridge-shrunk `extrusion_fraction` ($\pi_{\mathrm{ext}}$), and `5 kb` disk `abs_loop_prob`.
   - `hub_network` & `ps_scaling`: Per-hub effective-equilibrium fBm Gaussian network inversion (rank-1 shifted Cholesky, relaxed-Lasso springs, Sherman–Morrison `direct_fraction`) and Polovnikov $P(s)$ log-derivative extrusion scaling (`--scaling-out`).
-- `crates/rusty-loops-cli`: Thin `clap` CLI (`rusty-loops`) streaming one chromosome at a time with validated parameters (`--fdr`, `--z-init`, `--min-summit-fold`, `--barrier-l1-z`, `--stripe-l1-z`, `--lp-bp`, `--able-k`, `--capture-len-bp`, `--no-hybrid-pedestal`, `--multiscale-psf`, `--max-component-tethers`).
+  - `refine`: Single-pass `O(n_anchors)`-RAM `.pairs`/`.pairs.gz` (BGZF-safe `MultiGzDecoder`) engine for base-pair anchor super-resolution (`1D distal × 2D loop KDE`), strand-resolved `(-40 / +40 bp)` MNase protein-protection footprinting, and per-loop 4-strand uniformity ($\chi^2_3$) & `50 bp` pileup/IQR artifact QC.
+- `crates/rusty-loops-cli`: Thin `clap` CLI (`rusty-loops` + `rusty-loops refine`) streaming one chromosome at a time with validated parameters.
+
+## Base-Pair Anchor Refinement & Micro-C QC (`rusty-loops refine`)
+
+Works on **any** BEDPE (`rusty-loops`, `rusty-hiccups`, `cooltools`, `Mustache`) paired with a 4DN `.pairs`/`.pairs.gz`/`.pairs.bgz` file, appending 16 columns while preserving all input columns verbatim:
+
+- **Super-resolution summits:** `summit1_bp`, `summit2_bp` (`--replace-coords` optionally rewrites `start1..end2` to `summit ± footprint_half_width`).
+- **Strand-resolved MNase footprint scores (ChIP-free):** `footprint_sharp{1,2}` (wall-to-flank log-ratio), `footprint_peak_ratio{1,2}` (`60 bp / 150 bp` concentration), `footprint_div_z{1,2}` (`-40 bp` `-`-strand / `+40 bp` `+`-strand divergent cut-wall z-score), `footprint_fwhm{1,2}_bp`.
+- **4-strand & sub-bin dispersion QC (blacklist-free):** `n_pairs`, `strand_chi2_p` (exact $\chi^2_3$ test of `[++, +-, -+, --]` uniformity), `same_strand_frac`, `min_iqr_bp`, `pileup_50bp_frac`, `qc_flag` (`PASS`, `LOW_READS`, `STRAND_SKEW`, `PILEUP_ARTIFACT`, `STRAND_AND_PILEUP`).
+
+**Verified on ENCODE A673 Micro-C (`ENCFF446XQA.pairs.gz`, `12.18M` real cis pairs across `chr1:10–30 Mb` + `chr1:121.5–125.5 Mb`):**
+- **Speed & RAM:** **`1.18 s`** wall time, **`8.4 MB`** peak RSS (`>10M pairs/s`).
+- **Base-pair CTCF super-resolution (single-motif `5 kb` anchors, `n = 190`, zero ChIP/sequence):** median error drops from **`1,094 bp` (midpoint) → `22 bp`** (**50× finer**; **`76.3%` within `±50 bp`**, **`84.2%` within `±100 bp`**, **`86.3%` within `±200 bp`**). On non-CTCF `H3K27ac+` enhancers (`n = 41`), error drops `898 bp → 332 bp` (`<=500 bp`: `34.1% → 73.2%`).
+- ***De novo* CTCF vs. non-CTCF anchor classification (`n = 297`, zero ChIP/sequence):** `footprint_sharp` **AUROC = `0.858`**, `footprint_peak_ratio` **AUROC = `0.851`**, `footprint_div_z` **AUROC = `0.786`**.
+- **Artifact QC (`1 kb` euchromatin vs. centromeric hotspot, zero blacklist):** `95.4%` (`208/218`) euchromatin `PASS`; `pileup_50bp_frac` AUROC = `0.772`, `same_strand_dev` AUROC = `0.739` (`0.820` combined).
 
 ## Verified `v0.1.0` Benchmarks (Apple Silicon, `-t 8`, Strict 1:1 Bipartite Matching)
 

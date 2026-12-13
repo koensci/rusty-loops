@@ -12,3 +12,4 @@ pub mod model1d;
 pub mod prony;
 pub mod ps_scaling;
 pub mod psf;
+pub mod refine;

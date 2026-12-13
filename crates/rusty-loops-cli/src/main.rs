@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -20,20 +20,73 @@ use rusty_loops_core::io::{
     CoolerLoadOptions, CoolerReader, PairsLoadOptions, load_pairs_file, read_chrom_sizes,
 };
 use rusty_loops_core::ps_scaling::{GenomePsPool, write_scaling_tsv};
+use rusty_loops_core::refine::{RefineConfig, refine_loops_from_pairs, write_refined_bedpe};
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Super-resolve loop anchors to base-pair summits, score strand-resolved MNase footprints,
+    /// and run 4-strand / sub-bin dispersion artifact QC directly from `.pairs` / `.pairs.gz`.
+    Refine(RefineArgs),
+}
+
+#[derive(Debug, Args)]
+struct RefineArgs {
+    /// Input loop calls BEDPE/TSV (from `rusty-loops`, `rusty-hiccups`, `cooltools`, or `Mustache`)
+    bedpe: PathBuf,
+
+    /// Input 4DN `.pairs` / `.pairs.gz` / `.pairs.bgz` contact file
+    pairs: PathBuf,
+
+    /// Output refined BEDPE path (`-` writes to stdout)
+    #[arg(short = 'o', long = "output", default_value = "-")]
+    output: PathBuf,
+
+    /// Replace `start1/end1` and `start2/end2` with `[summit - half_width, summit + half_width]`
+    #[arg(long = "replace-coords")]
+    replace_coords: bool,
+
+    /// Half-width (bp) used when `--replace-coords` is enabled (default: 100 -> 200 bp anchors)
+    #[arg(long = "footprint-half-width", default_value_t = 100)]
+    footprint_half_width: u64,
+
+    /// Minimum cis separation (bp) for reads included in the 1D distal anchor track (default: 10000)
+    #[arg(long = "min-dist-1d", default_value_t = 10_000)]
+    min_dist_1d: u64,
+
+    /// Explicit padding (bp) around each anchor for per-loop 2D pair collection (default: 0 for >=4 kb anchors, 1000 for <4 kb)
+    #[arg(long = "loop-pad")]
+    loop_pad: Option<u64>,
+
+    /// Gaussian smoothing width σ (bp) for summit localization (default: 150)
+    #[arg(long = "smooth-sigma-bp", default_value_t = 150.0)]
+    smooth_sigma_bp: f64,
+
+    /// Number of Rayon worker threads (default: all logical cores; output is 100% deterministic)
+    #[arg(short = 't', long = "threads")]
+    threads: Option<usize>,
+
+    /// Verbose progress logging
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "rusty-loops",
     version,
-    about = "Pure-Rust biophysical deconvolution of chromatin loops, stripes, barriers, and microcompartments"
+    about = "Pure-Rust biophysical deconvolution of chromatin loops, stripes, barriers, and microcompartments",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Input `.mcool`/`.cool` URI (e.g. `file.mcool::resolutions/1000`) or `.pairs`/`.pairs.gz`
-    input: String,
+    input: Option<String>,
 
     /// Output loops BEDPE path (`-` writes to stdout)
     #[arg(short = 'o', long = "output")]
-    output: PathBuf,
+    output: Option<PathBuf>,
 
     /// Optional output path for directional 1D barriers BED
     #[arg(long = "barriers-out")]
@@ -136,8 +189,75 @@ struct Cli {
     verbose: bool,
 }
 
+fn run_refine(args: &RefineArgs) -> Result<()> {
+    let level = if args.verbose { "info" } else { "warn" };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level)))
+        .with_target(true)
+        .init();
+
+    if let Some(t) = args.threads {
+        if t == 0 {
+            bail!("--threads must be >= 1");
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build_global()
+            .context("Failed to initialize Rayon thread pool")?;
+    }
+    if !args.smooth_sigma_bp.is_finite() || args.smooth_sigma_bp <= 0.0 {
+        bail!(
+            "--smooth-sigma-bp must be finite and > 0, got {}",
+            args.smooth_sigma_bp
+        );
+    }
+
+    let t0 = Instant::now();
+    let cfg = RefineConfig {
+        min_dist_1d_bp: args.min_dist_1d,
+        loop_pad_bp: args.loop_pad,
+        smooth_sigma_bp: args.smooth_sigma_bp,
+        replace_coords: args.replace_coords,
+        footprint_half_width_bp: args.footprint_half_width,
+        ..RefineConfig::default()
+    };
+
+    let out = refine_loops_from_pairs(&args.bedpe, &args.pairs, &cfg)?;
+    if args.output.as_os_str() == "-" {
+        let stdout = std::io::stdout();
+        let mut w = BufWriter::new(stdout.lock());
+        write_refined_bedpe(&mut w, &out, &cfg)?;
+        w.flush()?;
+    } else {
+        let mut w = BufWriter::new(File::create(&args.output)?);
+        write_refined_bedpe(&mut w, &out, &cfg)?;
+        w.flush()?;
+    }
+
+    info!(
+        total_loops = out.loops.len(),
+        total_pairs_read = out.total_pairs_read,
+        cis_pairs_matched_2d = out.cis_pairs_matched_2d,
+        elapsed_secs = format_args!("{:.3}", t0.elapsed().as_secs_f64()),
+        "Finished rusty-loops refine"
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Commands::Refine(ref args)) = cli.command {
+        return run_refine(args);
+    }
+    let input = cli
+        .input
+        .clone()
+        .context("Missing required <INPUT> contact file (or run `rusty-loops refine --help`)")?;
+    let output = cli
+        .output
+        .clone()
+        .context("Missing required `-o / --output <OUTPUT>` path")?;
 
     let level = if cli.verbose { "info" } else { "warn" };
     tracing_subscriber::fmt()
@@ -234,9 +354,9 @@ fn main() -> Result<()> {
     cfg.deconvolve.able_k = cli.able_k;
     cfg.scaling.capture_len_bp = cli.capture_len_bp;
 
-    let is_pairs = cli.input.ends_with(".pairs")
-        || cli.input.ends_with(".pairs.gz")
-        || cli.input.ends_with(".pairs.bgz");
+    let is_pairs = input.ends_with(".pairs")
+        || input.ends_with(".pairs.gz")
+        || input.ends_with(".pairs.bgz");
 
     // Stream barriers and stripes per chromosome so `Model1D` is dropped immediately after each chrom.
     let mut barriers_writer = match &cli.barriers_out {
@@ -316,7 +436,7 @@ fn main() -> Result<()> {
             None => Default::default(),
         };
         let bundles = load_pairs_file(
-            &PathBuf::from(&cli.input),
+            &PathBuf::from(&input),
             &PairsLoadOptions {
                 resolution: res,
                 max_dist_bins,
@@ -330,7 +450,7 @@ fn main() -> Result<()> {
         }
         res
     } else {
-        let reader = CoolerReader::open(&cli.input, cli.resolution)?;
+        let reader = CoolerReader::open(&input, cli.resolution)?;
         let res = reader.resolution();
         let max_dist_bp = cli
             .max_dist_bp
@@ -386,11 +506,11 @@ fn main() -> Result<()> {
         annotate_hub_network_from_caches(&hub_caches, &mut all_loops);
     }
 
-    if cli.output.as_os_str() == "-" {
+    if output.as_os_str() == "-" {
         let stdout = std::io::stdout();
         write_loops_bedpe(BufWriter::new(stdout.lock()), &all_loops)?;
     } else {
-        write_loops_bedpe(BufWriter::new(File::create(&cli.output)?), &all_loops)?;
+        write_loops_bedpe(BufWriter::new(File::create(&output)?), &all_loops)?;
     }
     if let Some(ref p) = cli.sv_out {
         write_sv_bedpe(BufWriter::new(File::create(p)?), &all_svs)?;
@@ -408,4 +528,46 @@ fn main() -> Result<()> {
         "Finished rusty-loops"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_both_legacy_call_and_refine_subcommand() {
+        let legacy = Cli::parse_from([
+            "rusty-loops",
+            "sample.mcool::resolutions/1000",
+            "-o",
+            "loops.bedpe",
+            "-t",
+            "4",
+        ]);
+        assert!(legacy.command.is_none());
+        assert_eq!(legacy.input.as_deref(), Some("sample.mcool::resolutions/1000"));
+        assert_eq!(legacy.output.as_deref(), Some(std::path::Path::new("loops.bedpe")));
+
+        let refine = Cli::parse_from([
+            "rusty-loops",
+            "refine",
+            "loops.bedpe",
+            "contacts.pairs.gz",
+            "-o",
+            "refined.bedpe",
+            "--replace-coords",
+            "--footprint-half-width",
+            "75",
+        ]);
+        match refine.command {
+            Some(Commands::Refine(args)) => {
+                assert_eq!(args.bedpe, PathBuf::from("loops.bedpe"));
+                assert_eq!(args.pairs, PathBuf::from("contacts.pairs.gz"));
+                assert_eq!(args.output, PathBuf::from("refined.bedpe"));
+                assert!(args.replace_coords);
+                assert_eq!(args.footprint_half_width, 75);
+            }
+            None => panic!("expected Refine subcommand"),
+        }
+    }
 }
